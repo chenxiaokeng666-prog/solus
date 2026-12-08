@@ -2059,7 +2059,10 @@ class Solus:
             await asyncio.sleep(delay)
         # fragments held until the chain completes: an unfinished thought
         # waits out the typing gap instead of answering half a request
-        if _chain_open(self._burst) and not (
+        _in_chain = len(self._burst) >= 2 or \
+            (time.time() - getattr(self, "_last_flush_ts", 0)
+             < getattr(self.cfg, "chain_hold", 14.0))
+        if _chain_open(self._burst, _in_chain) and not (
                 _STOP_PLAIN.match(self._burst[-1].get("text") or "")
                 or _STATUS_PLAIN.match(self._burst[-1].get("text") or "")
                 or _ACK_PLAIN.match(self._burst[-1].get("text") or "")):
@@ -2073,9 +2076,10 @@ class Solus:
                 self._burst_held_tail = tail
                 self.trace("chain_hold", n=len(self._burst))
                 self._burst_task = asyncio.create_task(
-                    self._flush_burst(getattr(self.cfg, "chain_hold", 8.0)))
+                    self._flush_burst(getattr(self.cfg, "chain_hold", 14.0)))
                 return
         self._burst_held_tail = None
+        self._last_flush_ts = time.time()
         items, self._burst = self._burst, []
         if not items:
             return
@@ -2536,15 +2540,20 @@ class Solus:
         every, due, cron = parsed
         if full_tools is None:
             full_tools = creator == "owner"
-        sid = self.store.schedule_add(every, due, text, cron=cron,
-                                      creator=creator,
-                                      full_tools=full_tools)
+        sid, replaced = self.store.schedule_replace(
+            every, due, text, cron=cron, creator=creator,
+            full_tools=full_tools)
         local = time.strftime("%a %d %b, %H:%M", time.localtime(due))
         if cron:
             kind = f"cron {cron}"
         else:
             kind = f"every {every // 60} min" if every else "once"
-        return f"scheduled #{sid} ({kind}), first fire {local}"
+        moved = ""
+        if replaced:
+            old_local = time.strftime("%H:%M",
+                                      time.localtime(replaced[0]["next_due"]))
+            moved = f"; the earlier {old_local} one is cancelled"
+        return f"scheduled #{sid} ({kind}), first fire {local}{moved}"
 
     async def schedule_gated(self, when: str, text: str,
                              task_id: int | None) -> str:
@@ -3663,8 +3672,8 @@ class Solus:
         t = item.get("text") or ""
         _cfg = getattr(self, "cfg", None)
         _stitch = _cfg is not None and (
-            getattr(_cfg, "burst_debounce", 2.0) > 0
-            or getattr(_cfg, "chain_hold", 8.0) > 0)
+            getattr(_cfg, "burst_debounce", 5.0) > 0
+            or getattr(_cfg, "chain_hold", 14.0) > 0)
         if t and not item.get("callback_id") \
                 and self._pre_restart_claim(t):
             # replayed from before the restart: its own turn, marked so
@@ -4366,6 +4375,13 @@ class Solus:
                 n += 1
         for t in list(self._queued):
             t.cancel()          # parked rate-limited turns die with the rest
+        for t in list(self._awaiters()):
+            # parked approval-waiting turns die too: their cancel path
+            # closes the card (no tappable gate left) and frees the slot
+            if t is not me and not t.done():
+                self._stopped_tasks.add(t)
+                t.cancel()
+                n += 1
         for tid, t in list(self.workers.items()):
             if not t.done():
                 t.cancel()
@@ -8161,8 +8177,8 @@ def _burst_wait(items: list, cfg) -> float:
     so the sender finishes before the turn starts."""
     total = sum(len(i.get("text") or "") for i in items)
     if total >= 4000:
-        return max(1.5, getattr(cfg, "burst_debounce", 2.0))
-    return getattr(cfg, "burst_debounce", 2.0)
+        return max(1.5, getattr(cfg, "burst_debounce", 5.0))
+    return getattr(cfg, "burst_debounce", 5.0)
 
 
 # a bare ack is a complete message, never a chain fragment
@@ -8176,11 +8192,14 @@ _CHAIN_TAIL = re.compile(
     r"\bon|\bat|\bfrom|\bif|\bwhen|[:;,\(+-])$", re.I)
 
 
-def _chain_open(items: list) -> bool:
-    """The burst still reads as an unfinished thought: the last fragment
-    is short and stops without ending, continues a connector, or the whole
-    chain is one growing sentence. Separate complete requests are not a
-    chain and never hold."""
+def _chain_open(items: list, in_chain: bool = False) -> bool:
+    """The burst still reads as an unfinished thought. Textspeak mid-chain
+    fragments are statements WITHOUT terminal punctuation (his measured
+    cadence: 4-8 word fragments, median gap 7s, p75 13s) - word count
+    says nothing, the missing full stop does. A statement with terminal
+    punctuation still counts as open mid-chain (in_chain: the burst is
+    already growing, or this sender's last turn just ran) unless it asks
+    for something new. Separate complete requests never hold."""
     if not items:
         return False
     last = (items[-1].get("text") or "").strip()
@@ -8188,10 +8207,15 @@ def _chain_open(items: list) -> bool:
         return False
     if _CONTINUES.match(last):
         return True
-    words = last.split()
-    if len(words) < 6 and not re.search(r"[.!?]$", last):
+    if not re.search(r"[.!?][\"')\]]?$", last):
+        return True                     # no terminal punctuation
+    if bool(_CHAIN_TAIL.search(last)):
         return True
-    return bool(_CHAIN_TAIL.search(last))
+    # a question or a fresh deliverable request closes the thought even
+    # mid-chain; only plain statements keep it open
+    if in_chain and not last.endswith("?") and not _is_new_request(last):
+        return True
+    return False
 
 
 _MUTATE_TOOLS = {"write_file", "edit_file", "apply_patch", "pdf"}
