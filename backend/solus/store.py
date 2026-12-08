@@ -1876,6 +1876,40 @@ class Store:
         self.db.commit()
         return int(cur.lastrowid)
 
+    def schedule_replace(self, every_seconds, next_due: float, text: str,
+                         cron: str | None = None, creator: str = "owner",
+                         full_tools: bool = False):
+        """Insert a schedule that CORRECTS an existing one: any live
+        one-shot whose subject words contain (or are contained in) the
+        new text's is the same reminder moved - cancel it in the same
+        commit. A correction never leaves both rows live. Recurring rows
+        are never auto-cancelled. Returns (sid, cancelled_rows)."""
+        def words(t: str) -> set:
+            return {w for w in re.findall(r"[a-z0-9]+", (t or "").lower())
+                    if len(w) > 2}
+        new_w = words(text)
+        cancelled = []
+        if every_seconds is None and cron is None and new_w:
+            for r in self.db.execute(
+                    "SELECT id, text, next_due FROM schedules"
+                    " WHERE active=1 AND every_seconds IS NULL"
+                    " AND cron IS NULL"):
+                old_w = words(r["text"])
+                if old_w and (old_w <= new_w or new_w <= old_w):
+                    cancelled.append(dict(r))
+        cur = self.db.execute(
+            "INSERT INTO schedules(every_seconds, next_due, text, cron,"
+            " delete_after_run, creator, full_tools)"
+            " VALUES (?,?,?,?,0,?,?)",
+            (every_seconds, next_due, text, cron, creator,
+             1 if full_tools else 0))
+        sid = int(cur.lastrowid)
+        for r in cancelled:
+            self.db.execute("UPDATE schedules SET active=0 WHERE id=?",
+                            (r["id"],))
+        self.db.commit()
+        return sid, cancelled
+
     def schedule_get(self, sid: int):
         return self.db.execute(
             "SELECT id, every_seconds, next_due, last_run_at, last_status,"
