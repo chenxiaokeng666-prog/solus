@@ -5131,6 +5131,9 @@ def _app_only_cfg(tmp_path, url, port, telegram=False):
     import json as _j
     raw = {"providers": [{"name": "p", "base_url": url,
                           "api_key_env": "SOLUS_K_AO", "model": "m"}],
+           # stitching off like make_cfg: these tests assert transport,
+           # not the burst window, and the real defaults hold 14s+
+           "burst_debounce": 0, "chain_hold": 0,
            "paths": {"data": str(tmp_path / "d")},
            "services": {"app_api": True, "app_port": port},
            "env": {"SOLUS_K_AO": "k"}}
