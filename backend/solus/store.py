@@ -978,8 +978,9 @@ class Store:
             nt = " ".join(norm)
             supersede_old = 0
             for r in self.db.execute(
-                    "SELECT id, text FROM memory WHERE kind=? AND"
-                    " superseded_by IS NULL AND ts > ? LIMIT 300",
+                    "SELECT id, text, trust, status FROM memory WHERE"
+                    " kind=? AND superseded_by IS NULL AND ts > ?"
+                    " LIMIT 300",
                     (kind, time.time() - 48 * 3600)):
                 rt = re.sub(r"[^a-z0-9 ]+", " ",
                             r["text"].lower()).strip()
@@ -996,7 +997,15 @@ class Store:
                     if len(nt) > len(rt) and rt in nt:
                         # the longer wording carries more (a cancellation,
                         # an elaboration): it wins, the short row is
-                        # superseded, never silently lost
+                        # superseded, never silently lost - UNLESS the live
+                        # row is the owner's own confirmed fact: a
+                        # tentative outside wording never retires it, it
+                        # lands alongside for the dream pass or the owner
+                        # to resolve
+                        if r["trust"] == "owner" or \
+                                (status == "tentative"
+                                 and r["status"] == "confirmed"):
+                            break
                         supersede_old = r["id"]
                         break
                     return None

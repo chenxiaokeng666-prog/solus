@@ -1915,7 +1915,8 @@ class Solus:
             self.store.kv_set("boot_pending_texts", json.dumps({
                 "ts": time.time(),
                 "texts": [re.sub(r"\s+", " ", t.strip().lower())
-                          for t in dropped.values()]}))
+                          for t in dropped.values()
+                          if len(t.strip()) >= 12]}))
         if lost or dropped:
             text = "I restarted and cut off: "
             parts = []

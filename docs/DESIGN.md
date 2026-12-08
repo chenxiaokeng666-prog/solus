@@ -59,6 +59,7 @@ How Solus should act, tested as behaviors by the dogfood tester. Status is the h
 | No routine chatter; interrupt only for decisions, blockers, real results | Partly landed, needs an audit of every unprompted send |
 | Mid-task steering redirects running work to the latest instruction | In test |
 | Facts the owner states land once, with their message id | Landed: reworded duplicates collapse (48h containment dedupe), every fact carries source_message_id |
+| An outside restatement never retires the owner's confirmed fact | Landed: tentative/agent wordings longer than a live owner row land ALONGSIDE it under their own trust (never supersede); the dream pass or the owner resolves. Tentative rows never supersede confirmed rows either |
 | Owner-explicit saves of personal codes | Landed, owner-approved 2026-12-08: when the owner's current turn says remember/save/note/store/keep/don't forget, even secret-shaped text is stored as confirmed. Workers and unprompted tool saves still refuse; extraction refusal is scoped to the secret-shaped sentence so adjacent facts survive; egress scans are unchanged, stored secrets never leave in replies |
 
 ## 4. Deployment: hosted sandbox

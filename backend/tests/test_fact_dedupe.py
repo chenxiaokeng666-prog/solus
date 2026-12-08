@@ -119,3 +119,64 @@ def test_elaboration_supersedes_but_restatement_collapses(tmp_path):
                        source="chat") is not None
     assert st.remember("fact", "sam lives in pune near the college",
                        source="tool") is None
+
+
+def test_tentative_restatement_never_retires_owner_row(tmp_path):
+    """The three probe shapes from dogfood pass 11: web, agent and
+    whatsapp_import longer wordings land ALONGSIDE the owner's confirmed
+    row, never supersede it."""
+    st = Store(str(tmp_path))
+    owner_rows = [
+        st.remember("fact", "flight leaves at 7:40 pm",
+                    source="chat", trust="owner"),
+        st.remember("fact", "doctor appointment friday",
+                    source="chat", trust="owner"),
+        st.remember("fact", "gate code is 4417",
+                    source="chat", trust="owner"),
+    ]
+    # web-sourced longer restatement
+    st.remember("fact", "flight leaves at 7:40 pm tonight",
+                source="tool", trust="web")
+    # whatsapp-import longer restatement
+    st.remember("fact", "doctor appointment friday 5pm",
+                source="whatsapp_import")
+    # agent-trust longer restatement
+    st.remember("fact", "gate code is 4417 now",
+                source="tool", trust="agent")
+    live = st.db.execute(
+        "SELECT id, text, trust, status FROM memory"
+        " WHERE superseded_by IS NULL").fetchall()
+    live_ids = {r["id"] for r in live}
+    # every owner row still live
+    assert all(i in live_ids for i in owner_rows)
+    # the restatements landed too, as their own rows (outside sources
+    # stay tentative; an agent-trust tool save is confirmed but still
+    # never retires the owner's row)
+    extra = [r for r in live if r["id"] not in owner_rows]
+    assert len(extra) == 3
+    assert sum(1 for r in extra if r["status"] == "tentative") == 2
+    # owner facts still recallable
+    assert any("7:40 pm" in r for r in st.recall("flight"))
+
+
+def test_tentative_never_retires_confirmed_agent_row(tmp_path):
+    st = Store(str(tmp_path))
+    cid = st.remember("fact", "the build takes ten minutes",
+                      source="tool", trust="agent")
+    assert st.remember("fact", "the build takes ten minutes on ci",
+                       source="web" , trust="web") is not None
+    row = st.db.execute("SELECT superseded_by FROM memory WHERE id=?",
+                        (cid,)).fetchone()
+    assert row["superseded_by"] is None     # confirmed row survived
+
+
+def test_owner_correction_still_supersedes_owner_row(tmp_path):
+    st = Store(str(tmp_path))
+    old = st.remember("fact", "flight leaves at 7:40 pm",
+                      source="chat", trust="owner")
+    new = st.remember("fact", "flight leaves at 7:40 pm, moved to gate 9",
+                      source="chat", trust="owner")
+    assert new is not None
+    row = st.db.execute("SELECT superseded_by FROM memory WHERE id=?",
+                        (old,)).fetchone()
+    assert row["superseded_by"] == new      # owner correcting owner wins
