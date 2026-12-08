@@ -645,17 +645,48 @@ def _memory_file(args, ctx, app):
     return f"{out} in {memfiles.FILES[key]}.{note}"
 
 
+def _turn_text():
+    try:
+        import sys
+        ag = sys.modules.get("solus.agent")
+        return ag._TURN_TEXT.get() if ag is not None else ""
+    except Exception:
+        return ""
+
+
+def _origin_msg(ctx, app):
+    tid = getattr(ctx, "task_id", None)
+    if tid:
+        try:
+            o = app._origin(tid)
+            if isinstance(o, int):
+                return o
+        except Exception:
+            pass
+    mid = getattr(app, "_current_msg_id", None)
+    return mid if isinstance(mid, int) else None
+
+
 def _remember(args, ctx, app):
     text = args["text"].strip()
     if looks_secret(text):
-        return "refused: never store secrets in memory"
+        # his agent, his facts: when the owner tells this chat to save a
+        # personal code it is stored (egress scans still keep it home). A
+        # worker or an unprompted save is still refused.
+        turn = _turn_text()
+        explicit = re.search(
+            r"(?i)\b(remember|save|note|store|keep|don't forget|"
+            r"do not forget)\b", turn or "")
+        if getattr(ctx, "is_worker", False) or not explicit:
+            return "refused: never store secrets in memory"
     # Facts from a background task are tentative until the owner states them;
     # only the owner's own words make a confirmed note.
     status = "tentative" if getattr(ctx, "is_worker", False) else "confirmed"
     ctx.store.remember(args["kind"], text[:500], status=status,
                        source="tool",
                        trust="web" if getattr(ctx, "is_worker", False)
-                       else "agent")
+                       else "agent",
+                       source_message_id=_origin_msg(ctx, app))
     return "saved"
 
 

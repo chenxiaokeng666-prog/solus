@@ -95,8 +95,12 @@ class Config:
     album_debounce: float = 1.5  # merge window for photo albums
     loop_guard: bool = False  # debug: warn when DB work runs
     # on the event loop (spec F); never blocks, tests assert on it
-    burst_debounce: float = 0.4  # merge window for rapid texts;
-    # a 4000+ char paste stretches it to 1.5s (see agent._burst_wait)
+    burst_debounce: float = 2.0  # merge window for rapid texts; a
+    # 4000+ char paste stretches it a little (see agent._burst_wait)
+    chain_hold: float = 8.0      # extra wait when a burst still reads as
+    # an unfinished thought (his chains run 2-10s per fragment)
+    chain_max_hold: float = 90.0  # most time one chain may be held before
+    # it is answered as it stands
     front_timeout: int = 240     # hard cap on one chat turn, seconds
     quiet_start: int = 23        # local hour; proactive messages hold until
     quiet_end: int = 7           # quiet_end (heartbeat only, never reminders)
@@ -172,7 +176,8 @@ class Config:
             problems.append("max_workers must be >= 0 (0 = no cap)")
         if self.llm_max_concurrent < 0:
             problems.append("llm_max_concurrent must be >= 0 (0 = no cap)")
-        if self.burst_debounce < 0 or self.album_debounce < 0:
+        if self.burst_debounce < 0 or self.album_debounce < 0 \
+                or self.chain_hold < 0 or self.chain_max_hold < 0:
             problems.append("debounce windows must be >= 0")
         if self.heartbeat_minutes < 0:
             problems.append("heartbeat_minutes must be >= 0")
@@ -320,7 +325,9 @@ def load(path: str) -> Config:
         heartbeat_minutes=int(raw.get("heartbeat_minutes", 0)),
         album_debounce=float(raw.get("album_debounce", 1.5)),
         loop_guard=bool(raw.get("loop_guard", False)),
-        burst_debounce=float(raw.get("burst_debounce", 0.4)),
+        burst_debounce=float(raw.get("burst_debounce", 2.0)),
+        chain_hold=float(raw.get("chain_hold", 8.0)),
+        chain_max_hold=float(raw.get("chain_max_hold", 90.0)),
         front_timeout=int(raw.get("front_timeout", 240)),
         quiet_start=int(raw.get("quiet_start", 23)),
         quiet_end=int(raw.get("quiet_end", 7)),

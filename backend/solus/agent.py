@@ -369,6 +369,9 @@ class Solus:
         self._browser_lease = asyncio.Lock()
         self._stopping = False
         self.pending_approvals: dict[int, dict] = {}
+        # tasks currently parked on an approval card: their turn/worker
+        # timeout must not kill them, the card's own clock governs
+        self._approval_awaiters: set = set()
         self.worker_stall = 240     # seconds a model call may take
         self._denials: dict[int, int] = {}
         self._schedule_runs: set[int] = set()
@@ -1643,6 +1646,9 @@ class Solus:
             "card": {**card, "text": summary[:300]}}
         self._emit_app("approval", text=summary[:300], approval=card)
         granted, status = False, "denied"
+        _awaiter = asyncio.current_task()
+        if _awaiter is not None:
+            self._approval_awaiters.add(_awaiter)
         try:
             await asyncio.wait_for(ev.wait(), timeout=600)
             granted = bool(pend["granted"])
@@ -1655,6 +1661,8 @@ class Solus:
         finally:
             # cancelled or answered: the slot always goes, or a resumed
             # session locks on a gate nobody can answer
+            if _awaiter is not None:
+                self._approval_awaiters.discard(_awaiter)
             self.pending_approvals.pop(key, None)
             self._resolved(f"ap-{key}", status, pend)
         return granted
@@ -1929,6 +1937,9 @@ class Solus:
                 await self._flush_burst(0)
                 asyncio.create_task(self._safe_handle(item))
                 return
+            item.setdefault("_burst_ts", time.time())
+            if self._burst and not self._burst[0].get("_burst_ts"):
+                self._burst[0]["_burst_ts"] = item["_burst_ts"]
             self._burst.append(item)
             if self._burst_task is not None and not self._burst_task.done():
                 self._burst_task.cancel()
@@ -1954,6 +1965,18 @@ class Solus:
             delay = _burst_wait(self._burst, self.cfg)
         if delay > 0:
             await asyncio.sleep(delay)
+        # fragments held until the chain completes: an unfinished thought
+        # waits out the typing gap instead of answering half a request
+        if _chain_open(self._burst) and not (
+                _STOP_PLAIN.match(self._burst[-1].get("text") or "")
+                or _STATUS_PLAIN.match(self._burst[-1].get("text") or "")):
+            first_ts = self._burst[0].get("_burst_ts") or 0
+            held = time.time() - first_ts if first_ts else 0
+            if held < getattr(self.cfg, "chain_max_hold", 90.0):
+                self.trace("chain_hold", n=len(self._burst))
+                self._burst_task = asyncio.create_task(
+                    self._flush_burst(getattr(self.cfg, "chain_hold", 8.0)))
+                return
         items, self._burst = self._burst, []
         if not items:
             return
@@ -2764,7 +2787,8 @@ class Solus:
               "exactly NOTHING.\n\n" + text[:600]}],
             max_tokens=120, light=True, task="memory", background=True)
 
-    async def _auto_remember(self, text: str) -> None:
+    async def _auto_remember(self, text: str, msg_id: int | None = None
+                             ) -> None:
         """Index durable facts from the owner's own messages without being
         asked (Instinct-style: memory absorbs, the model does not decide)."""
         try:
@@ -2791,11 +2815,22 @@ class Solus:
                 # the model only extracts; code checks every line again:
                 # no secrets, and the words must come from his own message
                 # (idea: Mika's MemoryExtractor re-validation)
-                if tools.looks_secret(fact) or not tools.grounded_in(
-                        fact, text):
+                if tools.looks_secret(fact):
+                    # refusal is scoped to the secret-shaped sentence: an
+                    # address next to a wifi hint still lands
+                    kept = " ".join(
+                        p for p in re.split(r"(?<=[.!?])\s+", fact)
+                        if not tools.looks_secret(p)).strip()
+                    if len(kept) >= 8 and tools.grounded_in(kept, text):
+                        fact = kept
+                    else:
+                        self.trace("auto_remember_rejected", text=fact[:60])
+                        continue
+                if not tools.grounded_in(fact, text):
                     self.trace("auto_remember_rejected", text=fact[:60])
                     continue
-                self.store.remember(kind, fact, source="chat")
+                self.store.remember(kind, fact, source="chat",
+                                    source_message_id=msg_id)
                 self.trace("auto_remember", kind=kind, text=fact[:60])
         except Exception as e:
             self.trace("auto_remember_error", error=str(e)[:120])
@@ -4086,12 +4121,15 @@ class Solus:
             "summary": command[:80], "label": label,
             "task": owner, "card": {**card, "text": text}}
         btns = [("\u2705 Approve", f"ap:{task_id}")]
+        _awaiter = asyncio.current_task()
         if action_key:
             btns.append(("\u267b\ufe0f Always", f"ap:{task_id}:always"))
         btns.append(("\u274c Deny", f"deny:{task_id}"))
         mid = None
         granted = False
         status = "denied"
+        if _awaiter is not None:
+            self._approval_awaiters.add(_awaiter)
         try:
             # inside the try: a cancel while the card is still being sent
             # must free the slot and close whatever reached the owner
@@ -4111,6 +4149,8 @@ class Solus:
             await self._approval_closed(task_id, mid, "cancelled")
             raise
         finally:
+            if _awaiter is not None:
+                self._approval_awaiters.discard(_awaiter)
             self.pending_approvals.pop(task_id, None)
             self._resolved(f"ap-{task_id}", status, pend)
             if pend.get("reason") and label != "Request":
@@ -4307,17 +4347,30 @@ class Solus:
             inner = asyncio.create_task(
                 self._front_turn_inner(text, photo_id, reply_to, _queue))
             try:
-                done, _pending = await asyncio.wait(
-                    {inner}, timeout=getattr(self.cfg, "front_timeout", 240))
-                if not done:
-                    inner.cancel()
-                    self.trace("turn_timeout")
-                    await self.tg.send(
-                        "That turn took way too long, so I dropped it. The "
-                        "model chain may be hung; try again?",
-                        reply_to=reply_to)
-                else:
-                    inner.result()  # re-raise turn exceptions
+                cap = float(getattr(self.cfg, "front_timeout", 240))
+                loop = asyncio.get_event_loop()
+                deadline = loop.time() + cap
+                while True:
+                    done, _pending = await asyncio.wait(
+                        {inner},
+                        timeout=max(0.5, min(30.0,
+                                             deadline - loop.time())))
+                    if done:
+                        inner.result()  # re-raise turn exceptions
+                        break
+                    if inner in self._approval_awaiters:
+                        # parked on an approval card: the card's own
+                        # 10-minute clock governs, never the turn cap
+                        deadline = loop.time() + cap
+                        continue
+                    if loop.time() >= deadline:
+                        inner.cancel()
+                        self.trace("turn_timeout")
+                        await self.tg.send(
+                            "That turn took way too long, so I dropped it. "
+                            "The model chain may be hung; try again?",
+                            reply_to=reply_to)
+                        break
             except asyncio.CancelledError:
                 self._stopped_tasks.add(inner)
                 inner.cancel()      # /stop must stay a clean cancel
@@ -4491,7 +4544,7 @@ class Solus:
                 return
             if self.cfg.auto_memory and isinstance(text, str) \
                     and len(text.split()) >= 4 and not text.startswith("/"):
-                asyncio.create_task(self._auto_remember(text))
+                asyncio.create_task(self._auto_remember(text, reply_to))
 
             user_content: object = model_text
             needs_vision = False
@@ -7900,13 +7953,36 @@ def _clean_title(title: str) -> str:
 
 
 def _burst_wait(items: list, cfg) -> float:
-    """300-500ms merge window for rapid texts; a long paste (4000+
-    chars) stretches it to 1.5s so the sender finishes before the
-    turn starts."""
+    """Merge window for rapid texts, matched to human fragment cadence
+    (seconds, not milliseconds); a long paste (4000+ chars) stretches it
+    so the sender finishes before the turn starts."""
     total = sum(len(i.get("text") or "") for i in items)
     if total >= 4000:
-        return 1.5
-    return getattr(cfg, "burst_debounce", 0.4)
+        return max(1.5, getattr(cfg, "burst_debounce", 2.0))
+    return getattr(cfg, "burst_debounce", 2.0)
+
+
+_CHAIN_TAIL = re.compile(
+    r"(?:\band|\bor|\bbut|\bso|\bbecause|\bwith|\bfor|\bto|\bin|"
+    r"\bon|\bat|\bfrom|\bif|\bwhen|[:;,\(+-])$", re.I)
+
+
+def _chain_open(items: list) -> bool:
+    """The burst still reads as an unfinished thought: the last fragment
+    is short and stops without ending, continues a connector, or the whole
+    chain is one growing sentence. Separate complete requests are not a
+    chain and never hold."""
+    if not items:
+        return False
+    last = (items[-1].get("text") or "").strip()
+    if not last:
+        return False
+    if _CONTINUES.match(last):
+        return True
+    words = last.split()
+    if len(words) < 6 and not re.search(r"[.!?]$", last):
+        return True
+    return bool(_CHAIN_TAIL.search(last))
 
 
 def _burst_groups(items: list) -> list:

@@ -937,6 +937,21 @@ class Store:
             (kind, text.strip())).fetchone()
         if dup:
             return None
+        # one fact, no duplicates: the same fact worded two ways by two
+        # paths (tool call and chat extraction) is one row, not two
+        norm = re.sub(r"[^a-z0-9 ]+", " ", text.lower()).split()
+        if norm:
+            nt = " ".join(norm)
+            for r in self.db.execute(
+                    "SELECT text FROM memory WHERE kind=? AND superseded_by"
+                    " IS NULL AND ts > ? LIMIT 300",
+                    (kind, time.time() - 48 * 3600)):
+                rt = re.sub(r"[^a-z0-9 ]+", " ",
+                            r["text"].lower()).strip()
+                if rt and (nt in rt or rt in nt) and (
+                        min(len(nt), len(rt)) / max(len(nt), len(rt)) > 0.6
+                        or min(len(nt), len(rt)) >= 15):
+                    return None
         cur = self.db.execute(
             "INSERT INTO memory(kind, status, text, ts, source, trust,"
             " source_message_id) VALUES (?,?,?,?,?,?,?)",
