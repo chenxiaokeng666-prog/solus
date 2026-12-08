@@ -3220,10 +3220,10 @@ def test_default_burst_window_matches_typing_cadence(tmp_path):
                  providers=[Provider(name="p1", base_url="http://x",
                                      api_key_env="K1", model="m")],
                  data_dir=str(tmp_path))
-    # human fragments land seconds apart, not milliseconds (his chains run
-    # 2-10s per fragment)
-    assert 1.5 <= cfg.burst_debounce <= 3.0
-    assert cfg.chain_hold >= 5.0
+    # his corpus: fragments land p25=5s, median=7s, p75=13s apart; the
+    # debounce covers p25, the hold covers p75
+    assert 4.0 <= cfg.burst_debounce <= 6.0
+    assert cfg.chain_hold >= 13.0
     assert cfg.chain_max_hold >= 60.0
 
 
