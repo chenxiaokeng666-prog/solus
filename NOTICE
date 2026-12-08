@@ -1,0 +1,18 @@
+Solus - notice of third-party provenance
+
+All code in this repository is original and MIT-licensed (see LICENSE).
+Design ideas were studied from the open-source projects listed in
+docs/PROVENANCE.md; no third-party source code is currently vendored.
+
+If future commits vendor code from a permissively licensed project
+(MIT / Apache-2.0 / BSD), this file will name the component, its project,
+copyright holder and license, and the vendored files will keep their
+original copyright and license headers. Vendored code must remain
+license-compatible with MIT and will be marked "code reused" in
+docs/PROVENANCE.md.
+
+Telegram DM pairing (solus/pairing.py): the design (one-time 8-character
+codes, one-hour expiry, three pending, one request per person per ten
+minutes, lockout after five wrong approvals, 0600 storage) follows
+NousResearch/hermes-agent gateway/pairing.py, MIT License, Copyright
+(c) Nous Research. The code is our own implementation.

@@ -1,0 +1,357 @@
+"""Config loading. One YAML file; secrets come from the environment, never the file."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+
+
+
+@dataclass
+class Provider:
+    name: str
+    base_url: str
+    api_key_env: str
+    model: str
+    max_tokens: int = 4096
+    vision: bool = False
+    cooldown_429: int = 60      # seconds to skip this provider after a 429
+    cooldown_5xx: int = 30
+    timeout: int = 120
+    light: bool = False         # aux model: internal calls only (AA)
+    rpm: int = 0                # free-tier pace limit; 0 = unlimited
+    tpm: int = 0                # tokens/minute budget; 0 = unlimited
+    rpd: int = 0                # requests/day cap; 0 = unlimited
+    tpd: int = 0                # tokens/day cap; 0 = unlimited
+    price_in: float = 0.0       # USD per 1M prompt tokens (cost accounting)
+    price_out: float = 0.0      # USD per 1M completion tokens
+    keyless: bool = False       # endpoint allows anonymous calls (Kilo :free)
+    context: int = 0            # model context window in tokens; 0 = unknown
+    max_inflight: int = 0       # hard concurrency cap; 0 = no extra cap
+    account: str = ""           # quota group; several keys = several entries
+    enabled: bool = True        # False = kept in config but never called
+    reasoning_levels: list = field(default_factory=list)  # e.g. low/medium/high
+    free: bool | None = None    # price hint override; None = guess from limits
+    catalog: bool = False       # made from an API-keys entry: callable only
+                                # while pinned or listed as a fallback
+
+    def min_interval(self) -> float:
+        return 60.0 / self.rpm if self.rpm > 0 else 0.0
+
+    def api_key(self) -> str:
+        return os.environ.get(self.api_key_env, "")
+
+
+@dataclass
+class Config:
+    telegram_token_env: str
+    allowed_users: list[int]
+    providers: list[Provider]
+    data_dir: str = "./data"
+    telegram_on: bool = False   # opt-in: telegram.enabled must be true
+    max_workers: int = 0     # 0 = no fixed cap (queue only when nothing is free)
+    pace_start_rpm: int = 20     # calls/min a provider with no rpm set starts at
+    pace_floor_rpm: int = 2      # a 429 never pushes the learned pace below this
+    pace_down: float = 0.5       # multiply the pace by this after a 429
+    pace_down_gap_s: int = 30     # at most one cut per this many seconds
+    pace_up: float = 1.25        # ease up by this after a success streak
+    pace_ok_streak: int = 10     # successes in a row before easing up
+    rpm_per_worker: int = 6      # capped pools: auto-scale = learned rpm // this
+    workers_max: int = 8     # hard cap for NIM-pool auto-scale (rpm_total // 6)
+    front_max_steps: int = 8
+    worker_max_steps: int = 25
+    history_messages: int = 60
+    roll_every: int = 30           # new messages past the window before a re-summary
+    summary_cap: int = 2500        # chars of running summary kept in every prompt
+    dream_max_add: int = 5
+    dream_max_drop: int = 5
+    dream_max_fact: int = 240
+    constraints_max: int = 50
+    memfile_versions: int = 30
+    recall_limit: int = 8
+    nightly_hour: int = 3          # local hour the nightly prune + dream run; -1 = never
+    nightly_catch_up: bool = True  # also run later in the day if that hour was missed (app was off)
+    nightly_dream: bool = True     # the memory dream pass inside the nightly run
+    probe_enabled: bool = True     # weekly paraphrase recall probe (one model call a week)
+    probe_facts: int = 8
+    probe_min_rate: float = 0.6    # below this hit rate the probe flags embeddings as worth revisiting
+    import_batch_messages: int = 150   # chat lines per model call in a history import
+    import_batch_chars: int = 12000    # and at most this many characters per call
+    import_pace_s: float = 2.0         # minimum gap between batches (on top of provider pacing)
+    import_retries: int = 3            # tries per batch before the import pauses
+    import_facts_per_batch: int = 8
+    import_max_facts: int = 2000       # most facts one import may add
+    import_keep_raw: bool = False      # keep the staged chat lines after the import
+    import_auto_resume: bool = True    # continue a running import after a restart
+    import_date_order: str = "dmy"     # when a chat's dates are ambiguous: dmy or mdy
+    nightly_poll_s: int = 1800     # how often the nightly loop looks at the clock
+    shell_timeout: int = 120
+    reminder_poll: int = 20
+    timezone: str = "Asia/Calcutta"
+    asr: Provider | None = None
+    heartbeat_minutes: int = 0  # 0 = off; periodic self-review, speaks only if useful
+    album_debounce: float = 1.5  # merge window for photo albums
+    loop_guard: bool = False  # debug: warn when DB work runs
+    # on the event loop (spec F); never blocks, tests assert on it
+    burst_debounce: float = 0.4  # merge window for rapid texts;
+    # a 4000+ char paste stretches it to 1.5s (see agent._burst_wait)
+    front_timeout: int = 240     # hard cap on one chat turn, seconds
+    quiet_start: int = 23        # local hour; proactive messages hold until
+    quiet_end: int = 7           # quiet_end (heartbeat only, never reminders)
+    worker_timeout: int = 1800   # hard cap on one task, seconds
+    llm_max_concurrent: int = 0  # in-flight model calls; 0 = no cap (the learned pace guards the rate)
+    app_api: bool = False        # serve the app interface on loopback
+    net_allow: list = None       # domain allow list (empty: any public host)
+    net_deny: list = None        # domain deny list (wins over allow)
+    app_port: int = 8787
+    approval_mode: str = "smart"   # smart | manual | off (solus/risk.py)
+    browser_enabled: bool = False
+    browser_backend: str = "auto"      # auto | app | cdp
+    browser_bridge: str = ""           # host:port of the app WebView
+    phone_enabled: bool = False
+    mcp_config: str = ""        # path to mcp.json (default <data>/mcp.json)
+    shell_enabled: bool = True   # services toggles written by the app
+    auto_memory: bool = True     # index durable facts from his messages
+
+    def validate(self) -> None:
+        """Fail fast on config that would break at runtime."""
+        problems = []
+        if not self.providers:
+            problems.append("no providers configured")
+        for p in self.providers:
+            if not p.base_url.startswith(("http://", "https://")):
+                problems.append(f"provider {p.name}: bad base_url")
+            for fld in ("price_in", "price_out"):
+                v = getattr(p, fld)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or v != v or v in (float("inf"), float("-inf")) \
+                        or v < 0:
+                    problems.append(f"provider {p.name}: {fld} must be a "
+                                    "finite number, 0 or more")
+            if p.cooldown_429 < 1 or p.timeout < 5:
+                problems.append(f"provider {p.name}: cooldown/timeout too small")
+        for name, v in (("front_timeout", self.front_timeout),
+                        ("worker_timeout", self.worker_timeout),
+                        ("shell_timeout", self.shell_timeout)):
+            if v < 10:
+                problems.append(f"{name} must be >= 10s")
+        if not (0 <= self.quiet_start <= 23 and 0 <= self.quiet_end <= 23):
+            problems.append("quiet_start/quiet_end must be hours 0-23")
+        if not (0 < self.pace_down < 1 and self.pace_up > 1
+                and self.pace_floor_rpm >= 1 and self.pace_start_rpm >= 1
+                and self.pace_ok_streak >= 1 and self.rpm_per_worker >= 1
+                and self.pace_down_gap_s >= 0):
+            problems.append("pace settings: 0 < pace_down < 1 < pace_up, "
+                            "start/floor/streak/rpm_per_worker >= 1")
+        if not -1 <= self.nightly_hour <= 23:
+            problems.append("memory.nightly_hour must be -1 (never) or 0-23")
+        if not (1 <= self.probe_facts <= 50 and 0 <= self.probe_min_rate <= 1):
+            problems.append("memory.probe_facts 1-50, probe_min_rate 0-1")
+        if not (1 <= self.import_batch_messages <= 1000
+                and 1000 <= self.import_batch_chars <= 60000
+                and self.import_pace_s >= 0 and self.import_retries >= 1
+                and 1 <= self.import_facts_per_batch <= 30
+                and self.import_max_facts >= 0
+                and self.import_date_order in ("dmy", "mdy")):
+            problems.append(
+                "import: batch_messages 1-1000, batch_chars 1000-60000, "
+                "pace_s >= 0, retries >= 1, facts_per_batch 1-30, "
+                "max_facts >= 0, date_order dmy or mdy")
+        if self.nightly_poll_s < 5:
+            problems.append("memory.nightly_poll_s must be >= 5")
+        for name, lo in (("roll_every", 1), ("summary_cap", 300),
+                         ("dream_max_add", 0), ("dream_max_drop", 0),
+                         ("dream_max_fact", 20), ("constraints_max", 1),
+                         ("memfile_versions", 1), ("recall_limit", 1)):
+            if getattr(self, name) < lo:
+                problems.append(f"memory.{name} must be >= {lo}")
+
+        if self.max_workers < 0:
+            problems.append("max_workers must be >= 0 (0 = no cap)")
+        if self.llm_max_concurrent < 0:
+            problems.append("llm_max_concurrent must be >= 0 (0 = no cap)")
+        if self.burst_debounce < 0 or self.album_debounce < 0:
+            problems.append("debounce windows must be >= 0")
+        if self.heartbeat_minutes < 0:
+            problems.append("heartbeat_minutes must be >= 0")
+        if not self.allowed_users and not self.app_api \
+                and not self.telegram_on:
+            problems.append("no front door: set a Telegram token and "
+                            "allowed_users, or turn on services.app_api")
+        if problems:
+            raise ValueError("bad config: " + "; ".join(problems))
+
+    def apply_tuning(self) -> None:
+        """Push the memory knobs into the modules that read them."""
+        from . import dream, memfiles
+        from .store import Store
+        dream.MAX_ADD = self.dream_max_add
+        dream.MAX_DROP = self.dream_max_drop
+        dream.MAX_FACT = self.dream_max_fact
+        memfiles.KEEP_VERSIONS = self.memfile_versions
+        Store.MAX_CONSTRAINTS = self.constraints_max
+        Store.RECALL_LIMIT = self.recall_limit
+
+    def unkeyed(self) -> list[Provider]:
+        """Enabled providers that will be skipped at call time: no key."""
+        return [p for p in self.providers
+                if p.enabled and not p.api_key() and not p.keyless]
+
+    def any_usable(self) -> bool:
+        return any(p.enabled and (p.api_key() or p.keyless)
+                   for p in self.providers)
+
+    @property
+    def telegram_enabled(self) -> bool:
+        """Telegram runs only when telegram.enabled is true (or
+        SOLUS_TG_ENABLED) and a bot token is set. Allowed ids are
+        optional: with none, the owner links their account by pairing
+        code. Otherwise Solus is app-only (needs services.app_api)."""
+        return bool(self.telegram_on and self.telegram_token)
+
+    @property
+    def telegram_token(self) -> str:
+        return os.environ.get(self.telegram_token_env, "")
+
+
+def _tg_users(tg: dict) -> list[int]:
+    """Allowed ids from the file plus SOLUS_TG_ALLOWED_USERS (csv). Both
+    are optional now: people can also be approved by pairing code."""
+    ids = [int(u) for u in tg.get("allowed_users", [])]
+    for part in os.environ.get("SOLUS_TG_ALLOWED_USERS", "").split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) not in ids:
+            ids.append(int(part))
+    return ids
+
+
+def load(path: str) -> Config:
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    if path.endswith(".json") or text.lstrip().startswith("{"):
+        # the Android app writes JSON; no YAML library needed on-device
+        raw = json.loads(text)
+    else:
+        import yaml
+        raw = yaml.safe_load(text)
+    # JSON config may carry secrets as an "env" map (the app stores them);
+    # they go to the process environment, never into logs
+    for k, v in (raw.get("env") or {}).items():
+        if isinstance(v, str) and v and not os.environ.get(k):
+            os.environ[k] = v
+
+    try:                               # keys the app saved on its API keys screen
+        from . import providerenv
+        providerenv.ProviderEnv(
+            (raw.get("paths") or {}).get("data", "./data")).load_into_env()
+    except Exception:
+        pass
+    tg = dict(raw.get("telegram") or {})   # optional: app-only mode has none
+    try:                               # a bot the app paired (onboarding)
+        from . import onboarding
+        saved = onboarding.load_saved(
+            (raw.get("paths") or {}).get("data", "./data"))
+        if saved:
+            if not os.environ.get(tg.get("token_env", "SOLUS_TG_TOKEN")):
+                os.environ[tg.get("token_env", "SOLUS_TG_TOKEN")] = saved["token"]
+            tg["enabled"] = bool(saved.get("enabled", True))
+            tg["allowed_users"] = sorted(set(
+                [int(u) for u in tg.get("allowed_users", [])]
+                + [int(u) for u in saved.get("allowed_users", [])]))
+    except Exception:
+        pass
+    providers = [Provider(**p) for p in raw["providers"]]
+    limits = raw.get("limits", {})
+    memsec = raw.get("memory", {}) or {}
+    imp = raw.get("import", {}) or {}
+    paths = raw.get("paths", {})
+
+    cfg = Config(
+        telegram_token_env=tg.get("token_env", "SOLUS_TG_TOKEN"),
+        allowed_users=_tg_users(tg),
+        telegram_on=(tg.get("enabled", False) is True
+                     or os.environ.get("SOLUS_TG_ENABLED", "").lower()
+                     in ("1", "true", "yes")),
+        providers=providers,
+        data_dir=paths.get("data", "./data"),
+        max_workers=int(limits.get("workers", 0)),
+        workers_max=int(limits.get("workers_max", 8)),
+        pace_start_rpm=int(limits.get("pace_start_rpm", 20)),
+        pace_floor_rpm=int(limits.get("pace_floor_rpm", 2)),
+        pace_down=float(limits.get("pace_down", 0.5)),
+        pace_up=float(limits.get("pace_up", 1.25)),
+        pace_down_gap_s=int(limits.get("pace_down_gap_s", 30)),
+        pace_ok_streak=int(limits.get("pace_ok_streak", 10)),
+        rpm_per_worker=int(limits.get("rpm_per_worker", 6)),
+        front_max_steps=int(limits.get("front_max_steps", 8)),
+        worker_max_steps=int(limits.get("worker_max_steps", 25)),
+        history_messages=int(limits.get("history", 60)),
+        roll_every=int(memsec.get("roll_every", 30)),
+        summary_cap=int(memsec.get("summary_cap", 2500)),
+        dream_max_add=int(memsec.get("dream_max_add", 5)),
+        dream_max_drop=int(memsec.get("dream_max_drop", 5)),
+        dream_max_fact=int(memsec.get("dream_max_fact", 240)),
+        constraints_max=int(memsec.get("constraints_max", 50)),
+        memfile_versions=int(memsec.get("memfile_versions", 30)),
+        recall_limit=int(memsec.get("recall_limit", 8)),
+        nightly_hour=int(memsec.get("nightly_hour", 3)),
+        nightly_catch_up=bool(memsec.get("nightly_catch_up", True)),
+        nightly_dream=bool(memsec.get("nightly_dream", True)),
+        nightly_poll_s=int(memsec.get("nightly_poll_s", 1800)),
+        import_batch_messages=int(imp.get("batch_messages", 150)),
+        import_batch_chars=int(imp.get("batch_chars", 12000)),
+        import_pace_s=float(imp.get("pace_s", 2.0)),
+        import_retries=int(imp.get("retries", 3)),
+        import_facts_per_batch=int(imp.get("facts_per_batch", 8)),
+        import_max_facts=int(imp.get("max_facts", 2000)),
+        import_keep_raw=bool(imp.get("keep_raw", False)),
+        import_auto_resume=bool(imp.get("auto_resume", True)),
+        import_date_order=str(imp.get("date_order", "dmy")),
+        probe_enabled=bool(memsec.get("probe_enabled", True)),
+        probe_facts=int(memsec.get("probe_facts", 8)),
+        probe_min_rate=float(memsec.get("probe_min_rate", 0.6)),
+        shell_timeout=int(limits.get("shell_timeout", 120)),
+        reminder_poll=int(limits.get("reminder_poll", 20)),
+        timezone=raw.get("timezone", "Asia/Calcutta"),
+        asr=(Provider(**raw["asr"]) if raw.get("asr") else None),
+        heartbeat_minutes=int(raw.get("heartbeat_minutes", 0)),
+        album_debounce=float(raw.get("album_debounce", 1.5)),
+        loop_guard=bool(raw.get("loop_guard", False)),
+        burst_debounce=float(raw.get("burst_debounce", 0.4)),
+        front_timeout=int(raw.get("front_timeout", 240)),
+        quiet_start=int(raw.get("quiet_start", 23)),
+        quiet_end=int(raw.get("quiet_end", 7)),
+        worker_timeout=int(limits.get("worker_timeout", 1800)),
+        llm_max_concurrent=int(limits.get("llm_max_concurrent", 0)),
+        auto_memory=bool(raw.get("auto_memory", True)),
+        net_allow=list((raw.get("net") or {}).get("allow") or []),
+        net_deny=list((raw.get("net") or {}).get("deny") or []),
+        app_api=bool(raw.get("services", {}).get("app_api", False)),
+        app_port=int(raw.get("services", {}).get("app_port", 8787)),
+        approval_mode=(raw.get("approval_mode") if raw.get("approval_mode")
+                       in ("smart", "manual", "off") else "smart"),
+        mcp_config=str(raw.get("services", {}).get("mcp_config", "")),
+        browser_enabled=bool(raw.get("services", {}).get("browser", False)),
+        browser_bridge=str(raw.get("services", {}).get(
+            "browser_bridge", "")),
+        browser_backend=str(raw.get("services", {}).get(
+            "browser_backend", "auto")),
+        phone_enabled=bool(raw.get("services", {}).get("phone", False)),
+        shell_enabled=bool(raw.get("services", {}).get("shell", True)),
+    )
+    # the owner's own switches (set from chat, always approved) win over
+    # the yaml; read errors leave the yaml values alone
+    try:
+        with open(os.path.join(cfg.data_dir, "services.json")) as f:
+            ov = json.load(f)
+        if isinstance(ov, dict):
+            for key, attr in (("shell", "shell_enabled"),
+                              ("browser", "browser_enabled"),
+                              ("phone", "phone_enabled")):
+                if isinstance(ov.get(key), bool):
+                    setattr(cfg, attr, ov[key])
+    except (OSError, ValueError):
+        pass
+    cfg.validate()
+    return cfg

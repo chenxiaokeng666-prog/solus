@@ -1,0 +1,177 @@
+"""Secret scrubbing for anything that reaches the model or the logs.
+
+Idea: picoclaw's sensitive-data filtering (MIT). Implementation original.
+Tool output can surface keys from .env files, command lines, or fetched
+pages. The model does not need them and the logs must never hold them.
+"""
+
+from __future__ import annotations
+
+import re
+
+_PATTERNS = [
+    # Groq keys, AWS access key ids, bare JWTs (three base64url parts)
+    re.compile(r"\bgsk_[A-Za-z0-9]{20,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    # URL userinfo: https://user:pass@host or https://token@host
+    # (user:pass, or a long token; a plain login like git@host stays)
+    re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)(?:[^/\s@\"':]+:[^/\s@\"']+"
+               r"|[^/\s@\"':]{20,})(?=@)"),
+    # secrets in query strings and form bodies: ?key=..., &token=...
+    re.compile(r"(?i)([?&](?:api[_-]?key|apikey|key|token|access[_-]?token"
+               r"|signature|secret|password|passwd|pwd|sessionid)=)"
+               r"[^&\s\"'#]+"),
+    # short, common names (?code=, ?sid=, ?auth=, ?sig=, ?session=,
+    # ?tok=): only a value long enough to be a credential, so OAuth
+    # return codes, short ids and signed-link flags still read
+    re.compile(r"(?i)([?&](?:auth|sig|session|sid|code|tok)=)"
+               r"[^&\s\"'#]{16,}"),
+    # whole Cookie / Set-Cookie header values
+    re.compile(r"(?i)(\b(?:set-)?cookie\s*:\s*)[^\r\n]+"),
+    # session=..., tok=..., sessionid=... pairs (cookie style, any length)
+    re.compile(r"(?i)(\b(?:sessionid|session[_-]?token"
+               r"|csrf[_-]?token)\s*=\s*)[^\s;&\"']{3,}"),
+    # cookie-style pairs (not query-string ones, handled above)
+    re.compile(r"(?i)((?<![?&])\b(?:session|sid|tok)\s*=\s*)"
+               r"[^\s;&\"']{3,}"),
+    # key=value style: api_key=..., TOKEN: ..., password = "..."; a
+    # password is hidden whatever its length
+    re.compile(r"(?i)(\b(?:password|passwd|passphrase|pwd)\b\s*[:=]\s*"
+               r"[\"']?)[^\s\"']{1,}"),
+    re.compile(r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token"
+               r"|secret)\b\s*[:=]\s*[\"']?)[^\s\"']{6,}"),
+    # GitHub tokens
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    # Authorization headers
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{10,}"),
+    # Telegram bot token: 123456789:AAH...
+    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),
+    # common API key shapes: sk-..., nvapi-..., AIza..., xoxb-...
+    re.compile(r"\b(?:sk|pk|nvapi|xox[baprs]|AIza)[A-Za-z0-9_-]{15,}\b"),
+]
+
+
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END = re.compile(r"-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+PEM_CAP = 8192          # longest key body scrubbed after a BEGIN header
+
+
+def _redact_pem(text: str) -> str:
+    """Private key blocks, header through footer. A find loop with a body
+    cap, so many BEGIN lines and no END stay linear. A block with no END
+    (truncated output) goes from the header to the cap or end of text."""
+    if "-----BEGIN" not in text:
+        return text
+    out, pos, n = [], 0, len(text)
+    while True:
+        i = text.find("-----BEGIN", pos)
+        if i < 0:
+            break
+        m = _PEM_BEGIN.match(text, i)
+        if m is None:
+            out.append(text[pos:i + 10])
+            pos = i + 10
+            continue
+        limit = min(n, m.end() + PEM_CAP)
+        e = _PEM_END.search(text, m.end(), min(n, limit + 60))
+        end = e.end() if e else limit
+        out.append(text[pos:i])
+        out.append("[redacted]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_LITERALS: set[str] = set()
+
+
+def register_secret(value: str) -> None:
+    """A key the app saved: scrubbed by exact value from then on, whatever
+    shape it has (the patterns only know common shapes)."""
+    if isinstance(value, str) and len(value) >= 8:
+        _LITERALS.add(value)
+
+
+def forget_secret(value: str) -> None:
+    _LITERALS.discard(value)
+
+
+def redact(text: str) -> str:
+    if not text:
+        return text
+    for lit in sorted(_LITERALS, key=len, reverse=True):
+        if lit in text:
+            text = text.replace(lit, "[redacted]")
+    text = _redact_pem(text)
+    from . import secrets
+    text = secrets.scrub(text)
+    def _sub(m: re.Match) -> str:
+        if m.lastindex:                      # keep the label, hide the value
+            return m.group(1) + "[redacted]"
+        return "[redacted]"
+    for p in _PATTERNS:
+        text = p.sub(_sub, text)
+    return text
+
+
+_SKIP_KEYS = {"role", "id", "type", "name", "tool_call_id", "model", "url"}
+
+
+def scrub_messages(messages):
+    """Egress scan: a copy of an OpenAI-style message list with secrets
+    redacted in every text field (content, tool-call arguments), right
+    before it leaves the device for a model provider. Returns
+    (messages, changed) where changed counts the strings that were
+    altered. Image data and structural keys are left alone. Never raises:
+    on any surprise the original list is sent as is, redacted by the
+    other layers."""
+    changed = 0
+
+    def walk(v, key=None):
+        nonlocal changed
+        if isinstance(v, str):
+            if key in _SKIP_KEYS or len(v) < 8:
+                return v
+            out = redact(v)
+            if out != v:
+                changed += 1
+            return out
+        if isinstance(v, dict):
+            if v.get("type") == "image_url":
+                return v
+            return {k: walk(x, k) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [walk(x, key) for x in v]
+        return v
+
+    try:
+        return walk(messages), changed
+    except Exception:
+        return messages, 0
+
+
+def scrub_obj(v):
+    """Redact every string in a JSON-like value (no key is skipped: MCP
+    arguments such as url or name can carry a key too). Returns
+    (value, changed). Never raises: on a surprise the input is returned
+    unchanged."""
+    changed = 0
+
+    def walk(x):
+        nonlocal changed
+        if isinstance(x, str):
+            y = redact(x)
+            if y != x:
+                changed += 1
+            return y
+        if isinstance(x, dict):
+            return {k: walk(val) for k, val in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [walk(i) for i in x]
+        return x
+    try:
+        return walk(v), changed
+    except Exception:
+        return v, 0

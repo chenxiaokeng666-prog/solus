@@ -1,0 +1,90 @@
+"""Mirror every outbound Telegram action to the app's event stream.
+
+The agent keeps talking to one `tg` object. When the app API is on, `tg`
+is wrapped so replies, reactions and files also land in the app outbox.
+Messages that came from the app carry negative ids and have no Telegram
+message to react to, so those reactions go to the app only."""
+
+from __future__ import annotations
+
+import contextvars
+import os
+
+from .visible import strip_placeholders
+
+# where the current turn's output belongs: True when the owner wrote in
+# the app. Set per task, so overlapping turns never share it.
+_APP_ORIGIN: contextvars.ContextVar = contextvars.ContextVar(
+    "solus_app_origin", default=False)
+
+
+class MirrorTG:
+    def __init__(self, real, api):
+        self._real = real
+        self._api = api
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def _emit(self, type_, **kw):
+        try:
+            self._api.emit(type_, **kw)
+        except Exception:
+            pass        # the app stream must never break a Telegram send
+
+    async def send(self, text, reply_to=None, buttons=None):
+        text = strip_placeholders(text)
+        if not text and buttons is None:
+            return 0
+        if reply_to is not None and reply_to < 0:
+            # the owner wrote in the app: the answer stays in the app
+            _APP_ORIGIN.set(True)
+            if buttons is None:
+                self._emit("reply", text=text)
+            else:
+                # a buttons message answering an app turn is an approval
+                # the app must show, never a silent drop
+                self._emit("approval", text=text,
+                           buttons=[str(b[0]) for b in buttons])
+            return 0
+        _APP_ORIGIN.set(False)
+        if buttons is None:
+            self._emit("reply", text=text)
+        return await self._real.send(text, reply_to=reply_to,
+                                     buttons=buttons)
+
+    async def send_document(self, path, caption=""):
+        self._emit("file", text=caption or None, file=_file(path))
+        if _APP_ORIGIN.get():
+            return None
+        return await self._real.send_document(path, caption)
+
+    async def send_photo(self, path, caption="", *a, **k):
+        self._emit("file", text=caption or None, file=_file(path))
+        if _APP_ORIGIN.get():
+            return None
+        return await self._real.send_photo(path, caption, *a, **k)
+
+    async def react(self, message_id, emoji="\U0001f440"):
+        # the reaction belongs to the owner's message, never to an agent
+        # bubble: name it by its /v1/history id
+        hid = None
+        try:
+            hid = self._api.history_id_of(message_id)
+        except Exception:
+            pass
+        self._emit("react", emoji=emoji, target="user", msg_id=hid)
+        if message_id is not None and message_id < 0:
+            return None
+        return await self._real.react(message_id, emoji)
+
+    async def file_bytes(self, file_id):
+        if isinstance(file_id, str) and file_id.startswith("app:"):
+            with open(file_id[4:], "rb") as f:
+                return f.read()
+        return await self._real.file_bytes(file_id)
+
+
+def _file(path: str) -> dict:
+    name = os.path.basename(path)
+    return {"name": name, "mime": "", "url": "/v1/file/" + name}

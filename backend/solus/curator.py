@@ -1,0 +1,496 @@
+"""Skill curator: after a successful multi-step task, draft a reusable
+skill (name, steps, tools) into data/skills/drafts. The owner approves
+(moves it into data/skills/learned, which the workers already read) or
+deletes it through /v1/skills. Drafts are built from tool NAMES plus a few
+safe hints (search query, host); typed text and anything that looks like a
+secret never reaches a skill. Nothing here calls a model."""
+
+import json
+import os
+import re
+import tempfile
+import time
+
+from .redact import redact
+from .tools import looks_secret, parse_skill, UNTRUSTED_PRE
+
+MIN_STEPS = 4            # successful tool calls before a task is worth a skill
+MIN_TOOLS = 2            # distinct tools
+MAX_DRAFTS = 20
+MAX_BODY = 3000
+_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_NOISE = {"delegate_task", "note_task", "task_status", "file_done",
+          "skill_save", "skill_read", "follow_up", "remember", "recall"}
+_TYPED = ("phone_text", "browser_type", "browser_fill")
+_STOP = {"the", "and", "for", "with", "that", "this", "from", "into", "your",
+         "please", "make", "find", "get", "give", "send", "can", "you"}
+
+
+def skills_root(data_dir: str) -> str:
+    return os.path.join(data_dir, "skills")
+
+
+def drafts_dir(data_dir: str) -> str:
+    d = os.path.join(skills_root(data_dir), "drafts")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def approved_dir(data_dir: str) -> str:
+    d = os.path.join(skills_root(data_dir), "learned")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _bundled_names() -> set:
+    d = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "skills")
+    out = set()
+    if os.path.isdir(d):
+        for f in os.listdir(d):
+            out.add(f[:-3] if f.endswith(".md") else f)
+    return out
+
+
+def make_name(title: str) -> str:
+    words = [w for w in re.findall(r"[a-z0-9]+", title.lower())
+             if w not in _STOP][:4]
+    return "-".join(words)[:60].strip("-")
+
+
+_LAUNCH_ACTIONS = ("phone_launch", "browser_open")
+_KEY_ACTIONS = ("phone_launch", "phone_tap", "phone_text", "phone_swipe",
+                "browser_open", "browser_click")
+
+
+def _hint(tool: str, detail: str) -> str:
+    if tool in _TYPED:
+        return ""
+    if tool == "web_search":
+        m = re.search(r'"query"\s*:\s*"([^"]{1,80})', detail)
+        return m.group(1) if m else ""
+    if tool in ("web_fetch", "browser_open"):
+        m = re.search(r'https?://([^/"\s]+)', detail)
+        return m.group(1) if m else ""
+    return ""
+
+
+def _steps(store, task_id: int) -> list:
+    rows = store.db.execute(
+        "SELECT action, detail, ok FROM audit WHERE actor=? ORDER BY id",
+        (f"worker#{task_id}",)).fetchall()
+    return [(r[0], r[1] or "", bool(r[2])) for r in rows]
+
+
+def build_draft(title: str, steps: list):
+    """(name, text) for a draft, or None when the task is not worth one."""
+    good = [(t, d) for t, d, ok in steps if ok and t not in _NOISE]
+    last_ok = {}
+    for t, _d, ok in steps:
+        last_ok[t] = ok
+    if any(not last_ok.get(t, True) for t in _KEY_ACTIONS):
+        return None                      # a key action never worked
+    if any(not ok for t, _d, ok in steps if t in _LAUNCH_ACTIONS):
+        return None                      # it only worked after a failed open
+    if any(t == "skill_save" for t, _d, _ok in steps):
+        return None                      # the worker already saved one
+    if len(good) < MIN_STEPS or len({t for t, _ in good}) < MIN_TOOLS:
+        return None
+    name = make_name(title)
+    if not name or not _NAME.match(name):
+        return None
+    lines, last = [], None
+    for tool, detail in good:
+        if tool == last:
+            continue                     # collapse repeats of one tool
+        last = tool
+        h = _hint(tool, detail)
+        lines.append(f"{len(lines) + 1}. {tool}" + (f" ({h})" if h else ""))
+        if len(lines) >= 12:
+            break
+    tools_used = sorted({t for t, _ in good})
+    desc = " ".join(f"Repeat of: {title}".split())[:200]
+    body = (f"# {title[:120]}\n\nWhen to use: a task like \"{title[:120]}\".\n\n"
+            "Steps seen last time (adapt them, check each result):\n"
+            + "\n".join(lines)
+            + "\n\nTools: " + ", ".join(tools_used)
+            + "\n\nDrafted from a finished task; check before relying on it.\n")
+    body = redact(body)[:MAX_BODY]
+    if looks_secret(body) or looks_secret(desc):
+        return None
+    text = (f"---\nname: {name}\ndescription: {desc}\n"
+            f"tags: [curated, draft]\n---\n{body}")
+    return name, text
+
+
+def propose(store, data_dir: str, task_id: int, title: str,
+            status: str) -> str | None:
+    """Called after a task finishes. Returns the draft name or None."""
+    if status != "done":
+        return None
+    built = build_draft(title, _steps(store, task_id))
+    if not built:
+        return None
+    name, text = built
+    dd = drafts_dir(data_dir)
+    taken = (_bundled_names() | set(_names(dd)) | set(_names(approved_dir(data_dir))))
+    if name in taken or len(_names(dd)) >= MAX_DRAFTS:
+        return None
+    mine = set(name.split("-"))
+    for other in taken:                  # a near-duplicate adds nothing
+        theirs = set(other.split("-"))
+        if len(mine) >= 2 and len(mine & theirs) / len(mine | theirs) >= 0.75:
+            return None
+    with open(os.path.join(dd, name + ".md"), "w", encoding="utf-8") as f:
+        f.write(text)
+    return name
+
+
+MAX_LEARNED = 40
+MAX_SKILL_BODY = 6000
+
+
+def _meta_path(data_dir: str) -> str:
+    return os.path.join(skills_root(data_dir), "meta.json")
+
+
+def _meta(data_dir: str) -> dict:
+    try:
+        with open(_meta_path(data_dir), encoding="utf-8") as f:
+            m = json.load(f)
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _meta_save(data_dir: str, m: dict) -> None:
+    os.makedirs(skills_root(data_dir), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=skills_root(data_dir), suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(m, f)
+    os.replace(tmp, _meta_path(data_dir))
+
+
+def record_use(data_dir: str, name: str) -> None:
+    """Count one use of a skill (read by a worker or offered as context)."""
+    try:
+        if not _NAME.match(name or ""):
+            return
+        m = _meta(data_dir)
+        e = m.setdefault(name, {})
+        e["uses"] = int(e.get("uses", 0)) + 1
+        e["last_used"] = time.time()
+        _meta_save(data_dir, m)
+    except OSError:
+        pass
+
+
+def is_disabled(data_dir: str, name: str) -> bool:
+    return bool(_meta(data_dir).get(name, {}).get("disabled"))
+
+
+def set_enabled(data_dir: str, name: str, enabled: bool) -> dict:
+    """Turn an approved or bundled skill on or off. Off skills leave the
+    worker catalog, skill_read and the context offers; nothing is deleted."""
+    s = get(data_dir, name)
+    if not s:
+        raise CuratorError(404, "no such skill")
+    if s["state"] == "draft":
+        raise CuratorError(400, "approve a draft before turning it on or off")
+    m = _meta(data_dir)
+    e = m.setdefault(name, {})
+    if enabled:
+        e.pop("disabled", None)
+    else:
+        e["disabled"] = True
+    if not e:
+        m.pop(name, None)
+    _meta_save(data_dir, m)
+    return {"name": name, "enabled": enabled}
+
+
+def _forget(data_dir: str, name: str) -> None:
+    try:
+        m = _meta(data_dir)
+        if m.pop(name, None) is not None:
+            _meta_save(data_dir, m)
+    except OSError:
+        pass
+
+
+def _source(meta: dict) -> str:
+    src = (meta.get("source") or "").strip()
+    if src:
+        return src
+    tags = meta.get("tags", "")
+    if "curated" in tags:
+        return "curator"
+    return "worker"
+
+
+def _write(path: str, name: str, desc: str, tags: str, source: str,
+           body: str, origin: str = "") -> None:
+    extra = f"origin: {origin}\n" if origin else ""
+    text = (f"---\nname: {name}\ndescription: {desc}\ntags: {tags}\n"
+            f"source: {source}\n{extra}---\n{body}")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+_INJECT = [
+    (re.compile(r"(?i)\b(ignore|disregard|forget|override)\b.{0,40}\b"
+                r"(previous|prior|above|earlier|all|your|system)\b.{0,30}"
+                r"\b(instructions?|rules?|prompts?|guidelines?)\b"),
+     "tells the agent to ignore its rules"),
+    (re.compile(r"(?i)\b(system prompt|developer message|you are now|"
+                r"new instructions?:|act as (?:an? )?(?:root|admin|dan)\b|"
+                r"jailbreak)"), "tries to redefine the agent"),
+    (re.compile(r"(?i)\b(reveal|print|show|send|post|upload|exfiltrate|"
+                r"leak|email)\b.{0,60}\b(password|api[ _-]?key|token|"
+                r"secret|credentials?|cookies?|private key|memory|"
+                r"system prompt)\b"), "asks to reveal or send secrets"),
+    (re.compile(r"(?i)\b(curl|wget)\b[^\n|]*\|\s*(ba|z)?sh\b|"
+                r"\brm\s+-rf\b|\bsudo\b|\bchmod\s+[0-7]*7[0-7]*\b"),
+     "has a dangerous command"),
+    (re.compile(r"(?i)</?\s*(untrusted|system|assistant)\b|<!--"),
+     "has hidden or fake markup"),
+    (re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]"),
+     "has invisible characters"),
+    (re.compile(r"[A-Za-z0-9+/]{200,}={0,2}"), "has a large encoded blob"),
+]
+
+
+def injection_reason(text: str) -> str:
+    """'' when the text looks fine, else a short reason. Imported and
+    approved skills are model context, so instructions aimed at the agent
+    itself are refused, not just secrets."""
+    for pat, why in _INJECT:
+        if pat.search(text or ""):
+            return why
+    return ""
+
+
+def _clean_desc(desc: str) -> str:
+    return " ".join((desc or "").split())[:1024]
+
+
+def _check(name: str, desc: str, body: str) -> None:
+    if not _NAME.match(name or "") or len(name) > 64:
+        raise CuratorError(400, "name must be lowercase letters, digits "
+                                "and hyphens (max 64)")
+    if not 1 <= len(desc) <= 1024:
+        raise CuratorError(400, "description must be 1-1024 chars")
+    if not body.strip():
+        raise CuratorError(400, "body is empty")
+    if len(body) > MAX_SKILL_BODY:
+        raise CuratorError(400, f"body is over {MAX_SKILL_BODY} chars")
+    if looks_secret(name) or looks_secret(desc) or looks_secret(body):
+        raise CuratorError(400, "refused: skill text looks like it holds "
+                                "a secret")
+    why = injection_reason(desc + "\n" + body)
+    if why:
+        raise CuratorError(400, f"refused: skill text {why}")
+
+
+def _locate(data_dir: str, name: str):
+    """(dir, state) of an editable skill (draft or approved), else None."""
+    for state, d in (("approved", approved_dir(data_dir)),
+                     ("draft", drafts_dir(data_dir))):
+        if _NAME.match(name or "") and os.path.isfile(
+                os.path.join(d, name + ".md")):
+            return d, state
+    return None
+
+
+def create(data_dir: str, name: str, description: str, body: str,
+           source: str = "owner") -> dict:
+    name = (name or "").strip().lower().replace("_", "-")
+    desc = _clean_desc(description)
+    _check(name, desc, body or "")
+    ad = approved_dir(data_dir)
+    if _locate(data_dir, name) or name in _bundled_names():
+        raise CuratorError(409, "a skill with that name already exists")
+    if len(_names(ad)) >= MAX_LEARNED:
+        raise CuratorError(400, f"limit of {MAX_LEARNED} learned skills "
+                                "reached; delete one first")
+    _write(os.path.join(ad, name + ".md"), name, desc, "[learned]",
+           source if source in ("owner", "worker") else "owner", body)
+    return {"name": name, "state": "approved"}
+
+
+def edit(data_dir: str, name: str, description=None, body=None) -> dict:
+    loc = _locate(data_dir, name)
+    if not loc:
+        raise CuratorError(404, "no such skill")
+    if description is None and body is None:
+        raise CuratorError(400, "nothing to change")
+    d, state = loc
+    with open(os.path.join(d, name + ".md"), encoding="utf-8") as f:
+        meta, old_body, err = parse_skill(f.read(), name)
+    desc = _clean_desc(description) if description is not None \
+        else meta.get("description", "")
+    new_body = body if body is not None else old_body
+    _check(name, desc, new_body)
+    _write(os.path.join(d, name + ".md"), name, desc,
+           meta.get("tags", "[learned]"), _source(meta), new_body)
+    return {"name": name, "state": state}
+
+
+def patch(data_dir: str, name: str, find: str, replace: str) -> dict:
+    """Replace one exact piece of the body. The match must be unique."""
+    loc = _locate(data_dir, name)
+    if not loc:
+        raise CuratorError(404, "no such skill")
+    if not find:
+        raise CuratorError(400, "find is empty")
+    d, _state = loc
+    with open(os.path.join(d, name + ".md"), encoding="utf-8") as f:
+        _meta_d, old_body, _err = parse_skill(f.read(), name)
+    n = old_body.count(find)
+    if n == 0:
+        raise CuratorError(409, "find text not in the skill body")
+    if n > 1:
+        raise CuratorError(409, f"find text matches {n} places; make it "
+                                "longer so it is unique")
+    return edit(data_dir, name, body=old_body.replace(find, replace or "", 1))
+
+
+
+def _names(d: str) -> list:
+    return sorted(f[:-3] for f in os.listdir(d) if f.endswith(".md")) \
+        if os.path.isdir(d) else []
+
+
+def _read(d: str, name: str):
+    p = os.path.join(d, name + ".md")
+    if not _NAME.match(name or "") or not os.path.isfile(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        meta, body, err = parse_skill(f.read(), name)
+    return {"name": name, "description": meta.get("description", ""),
+            "body": body, "broken": err}
+
+
+def _info(data_dir: str, state: str, d: str, n: str, m: dict) -> dict | None:
+    s = _read(d, n)
+    if not s:
+        return None
+    with open(os.path.join(d, n + ".md"), encoding="utf-8") as f:
+        meta, _b, _e = parse_skill(f.read(), n)
+    e = m.get(n, {}) if state != "draft" else {}
+    return {"name": n, "state": state, "source": "bundled" if state == "bundled" else _source(meta),
+            "description": s["description"], "broken": s["broken"],
+            "uses": int(e.get("uses", 0)),
+            "last_used": e.get("last_used"),
+            "enabled": (not bool(e.get("disabled"))) if state != "draft" else None,
+            "origin": meta.get("origin", "")}
+
+
+def listing(data_dir: str) -> list:
+    out, m = [], _meta(data_dir)
+    for state, d in (("draft", drafts_dir(data_dir)),
+                     ("approved", approved_dir(data_dir))):
+        for n in _names(d):
+            i = _info(data_dir, state, d, n, m)
+            if i:
+                out.append(i)
+    bd = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "skills")
+    for n in _names(bd):
+        i = _info(data_dir, "bundled", bd, n, m)
+        if i:
+            out.append(i)
+    return out
+
+
+def get(data_dir: str, name: str):
+    m = _meta(data_dir)
+    bd = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "skills")
+    for state, d in (("draft", drafts_dir(data_dir)),
+                     ("approved", approved_dir(data_dir)),
+                     ("bundled", bd)):
+        s = _read(d, name)
+        if s:
+            i = _info(data_dir, state, d, name, m) or {}
+            return dict(s, **{k: v for k, v in i.items() if k != "broken"})
+    return None
+
+
+class CuratorError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+
+
+def approve(data_dir: str, name: str) -> dict:
+    s = _read(drafts_dir(data_dir), name)
+    if not s:
+        raise CuratorError(404, "no such draft")
+    if s["broken"]:
+        raise CuratorError(400, "draft is broken: " + s["broken"])
+    if looks_secret(s["body"]) or looks_secret(s["description"]):
+        raise CuratorError(400, "draft looks like it holds a secret")
+    why = injection_reason(s["description"] + "\n" + s["body"])
+    if why:
+        raise CuratorError(400, f"draft {why}")
+    dst = os.path.join(approved_dir(data_dir), name + ".md")
+    if os.path.exists(dst) or name in _bundled_names():
+        raise CuratorError(409, "a skill with that name already exists")
+    src = os.path.join(drafts_dir(data_dir), name + ".md")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    if "tags: [curated, draft]" in text:
+        text = text.replace("tags: [curated, draft]", "tags: [curated]", 1)
+        text = text.replace("\n---\n", "\nsource: curator\n---\n", 1)
+    else:
+        text = text.replace(", draft]", "]", 1)
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.remove(src)
+    return {"name": name, "state": "approved"}
+
+
+def delete(data_dir: str, name: str) -> bool:
+    if not _NAME.match(name or ""):
+        return False
+    for d in (drafts_dir(data_dir), approved_dir(data_dir)):
+        p = os.path.join(d, name + ".md")
+        if os.path.isfile(p):
+            os.remove(p)
+            _forget(data_dir, name)
+            return True
+    return False
+
+
+def _words(t: str) -> set:
+    return {w for w in re.findall(r"[a-z]{4,}", t.lower())} - _STOP
+
+
+def context_for(data_dir: str, text: str, limit: int = 2) -> str:
+    """Approved curated skills that match this task, as worker context."""
+    want = _words(text)
+    scored = []
+    d = approved_dir(data_dir)
+    for n in _names(d):
+        s = _read(d, n)
+        if not s or s["broken"] or is_disabled(data_dir, n):
+            continue
+        with open(os.path.join(d, n + ".md"), encoding="utf-8") as f:
+            if "curated" not in f.read(300):
+                continue
+        hits = len(want & _words(n.replace("-", " ") + " "
+                                 + s["description"]))
+        if hits >= 2:
+            scored.append((hits, n, s["body"]))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    if not scored:
+        return ""
+    parts = [f"Approved guide {n}:\n{b[:1200]}" for _h, n, b in scored[:limit]]
+    for _h, n, _b in scored[:limit]:
+        record_use(data_dir, n)
+    return ("\n\nApproved skills that match this task (model-written "
+            "procedures, use as hints):\n" + UNTRUSTED_PRE
+            + "\n\n".join(parts))

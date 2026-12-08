@@ -1,0 +1,446 @@
+"""Telegram rich formatting: HTML rendering, splitting, fallback, albums."""
+
+import asyncio
+import json
+import re
+from types import SimpleNamespace
+
+from solus import tools
+
+from solus.telegram import Telegram, NullTG, _md_to_html, _rich, _plain
+
+
+def run(c):
+    return asyncio.run(c)
+
+
+def tags_balanced(html: str) -> bool:
+    stack = []
+    for m in re.finditer(r"<(/?)(b|i|code|pre|a)\b[^>]*>", html):
+        if m.group(1):
+            if not stack or stack.pop() != m.group(2):
+                return False
+        else:
+            stack.append(m.group(2))
+    return not stack
+
+
+def test_bold_italic_code():
+    h = _md_to_html("**bold** *it* `x = 1`")
+    assert "<b>bold</b>" in h and "<i>it</i>" in h and "<code>x = 1</code>" in h
+    assert tags_balanced(h)
+
+
+def test_identifiers_are_not_italic():
+    assert _md_to_html("snake_case_name and foo_bar_baz") == \
+        "snake_case_name and foo_bar_baz"
+
+
+def test_fence_escapes_contents():
+    h = _md_to_html("```python\nif a < b & c > d:\n    pass\n```")
+    assert h.startswith('<pre><code class="language-python">')
+    assert "a &lt; b &amp; c &gt; d" in h
+    assert tags_balanced(h)
+
+
+def test_inline_code_escapes_and_stays_literal():
+    h = _md_to_html("run `**not bold** <x>` please")
+    assert "<code>**not bold** &lt;x&gt;</code>" in h
+    assert "<b>not bold</b>" not in h
+
+
+def test_raw_html_is_escaped():
+    h = _md_to_html("look <b>not bold</b> & <u>nope</u>")
+    assert "<b>not bold</b>" not in h
+    assert "&lt;b&gt;not bold&lt;/b&gt;" in h
+    assert "&lt;u&gt;" in h
+
+
+def test_link_rendered_and_url_escaped():
+    h = _md_to_html("see [the docs](https://x.example/a?b=1&c=2)")
+    assert h == 'see <a href="https://x.example/a?b=1&amp;c=2">the docs</a>'
+
+
+def test_list_lines_stay_literal():
+    h = _md_to_html("- one\n- two")
+    assert h == "- one\n- two"
+
+
+def test_long_message_chunks_are_each_valid():
+    chunks = _rich("**para** " + "word " * 2000 + "\n```\ncode " * 800 + "\n```")
+    assert len(chunks) > 1
+    for c in chunks:
+        assert tags_balanced(c)
+        assert len(c) <= 4096
+
+
+def _tg_with_script(script):
+    """Telegram with a scripted _post: script maps method -> reply or raises."""
+    tg = Telegram("tok", [42])
+    calls = []
+
+    async def post(method, **kw):
+        calls.append((method, kw))
+        step = script(method, kw)
+        if isinstance(step, Exception):
+            raise step
+        return step
+    tg._post = post
+    return tg, calls
+
+
+def test_send_uses_html_and_falls_back_to_plain_on_parse_error():
+    def script(method, kw):
+        assert method == "sendMessage"
+        if kw["json"].get("parse_mode") == "HTML":
+            return RuntimeError("Bad Request: can't parse entities")
+        return {"message_id": 7}
+    tg, calls = _tg_with_script(script)
+
+    async def post(method, **kw):      # first call raises, fallback succeeds
+        calls.append((method, kw))
+        if kw["json"].get("parse_mode") == "HTML":
+            raise RuntimeError("Bad Request: can't parse entities")
+        return {"message_id": 7}
+    tg._post = post
+    mid = run(tg.send("hello **world** <tag>"))
+    assert mid == 7
+    html_call, plain_call = [kw["json"] for m, kw in calls
+                             if m == "sendMessage"]
+    assert html_call.get("parse_mode") == "HTML"
+    assert "<b>world</b>" in html_call["text"]
+    assert "parse_mode" not in plain_call
+    assert plain_call["text"] == "hello world <tag>"     # stripped, not rich
+    run(tg.close())
+
+
+def test_send_with_buttons_is_always_plain():
+    # Approval prompts carry commands: glob and underscore text must reach
+    # the owner verbatim, never markdown-rendered.
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 3})
+    run(tg.send("Okay to run this?\nrm -rf *.log *.tmp",
+                buttons=[("Approve", "ap:1"), ("Deny", "deny:1")]))
+    (payload,) = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    assert "parse_mode" not in payload
+    assert "rm -rf *.log *.tmp" in payload["text"]
+    assert "<b>" not in payload["text"] and "<i>" not in payload["text"]
+    kb = payload["reply_markup"]["inline_keyboard"][0]
+    assert kb[0]["text"] == "Approve" and kb[1]["callback_data"] == "deny:1"
+    run(tg.close())
+
+
+def test_send_strips_nul_bytes():
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 4})
+    run(tg.send("a\x00b **c\x00d**"))
+    (payload,) = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    assert "\x00" not in payload["text"]
+    assert "ab" in payload["text"] and "<b>cd</b>" in payload["text"]
+    run(tg.close())
+
+
+def test_plain_fallback_uses_split_source():
+    # The fallback text must be the same chunk's words, markers stripped.
+    assert _plain("a **b** `c`") == "a b c"
+
+
+def test_send_album_groups_and_caption(tmp_path):
+    paths = []
+    for i in range(12):
+        p = tmp_path / f"p{i}.png"
+        p.write_bytes(b"\x89PNG" + bytes([i]))
+        paths.append(str(p))
+    tg, calls = _tg_with_script(lambda m, kw: [{"message_id": 1}])
+    run(tg.send_album(paths, caption="shots"))
+    albums = [kw for m, kw in calls if m == "sendMediaGroup"]
+    assert len(albums) == 2                              # 10 + 2
+    media = json.loads(albums[0]["data"]["media"])
+    assert len(media) == 10
+    assert media[0]["caption"] == "shots"
+    assert all(i["media"].startswith("attach://") for i in media)
+    assert len(albums[0]["files"]) == 10
+    media2 = json.loads(albums[1]["data"]["media"])
+    assert len(media2) == 2 and "caption" not in media2[0]
+    run(tg.close())
+
+
+def test_send_album_single_and_empty(tmp_path):
+    tg, calls = _tg_with_script(lambda m, kw: [{"message_id": 1}])
+    assert run(tg.send_album([])) is False
+    assert calls == []
+    p = tmp_path / "one.png"
+    p.write_bytes(b"\x89PNG")
+    assert run(tg.send_album([str(p)])) is True
+    assert [m for m, _ in calls] == ["sendMediaGroup"]
+    run(tg.close())
+
+
+def test_send_album_falls_back_to_documents(tmp_path):
+    p = tmp_path / "a.png"
+    p.write_bytes(b"\x89PNG")
+
+    def script(method, kw):
+        media = json.loads(kw["data"]["media"])
+        if media[0]["type"] == "photo":
+            raise RuntimeError("Bad Request: can't parse entities")
+        return [{"message_id": 9}]
+    tg, calls = _tg_with_script(script)
+    assert run(tg.send_album([str(p)], caption="c")) is True
+    groups = [json.loads(kw["data"]["media"])
+              for m, kw in calls if m == "sendMediaGroup"]
+    assert [g[0]["type"] for g in groups] == ["photo", "document"]
+    assert groups[1][0]["caption"] == "c"     # caption survives the resend
+    run(tg.close())
+
+
+def test_send_album_reports_failure_when_documents_also_fail(tmp_path):
+    p = tmp_path / "a.png"
+    p.write_bytes(b"\x89PNG")
+
+    def script(method, kw):
+        raise RuntimeError("Bad Request: can't parse entities")
+    tg, calls = _tg_with_script(script)
+    assert run(tg.send_album([str(p)])) is False
+    run(tg.close())
+
+
+def test_send_album_routes_oversized_photos_to_documents(tmp_path):
+    big = tmp_path / "big.png"
+    with open(big, "wb") as f:
+        f.truncate(11 * 1024 * 1024)
+    small = tmp_path / "small.png"
+    small.write_bytes(b"\x89PNG")
+    tg, calls = _tg_with_script(lambda m, kw: [{"message_id": 1}])
+    assert run(tg.send_album([str(big), str(small)])) is True
+    (media,) = [json.loads(kw["data"]["media"])
+                for m, kw in calls if m == "sendMediaGroup"]
+    # a mixed group with one oversized photo goes as documents, uniformly
+    assert [i["type"] for i in media] == ["document", "document"]
+    run(tg.close())
+
+
+def test_nulltg_has_album():
+    assert run(NullTG().send_album(["/nope.png"], caption="x")) is True
+
+
+def test_link_label_naming_another_host_is_dropped():
+    # a label that names a different host hides the real target: print the
+    # URL instead of linking the label
+    assert _md_to_html("[google.com](https://evil.example/x)") == \
+        "https://evil.example/x"
+    # same host (www. ignored) keeps the anchor
+    assert _md_to_html("[x.example](https://www.x.example/a)") == \
+        '<a href="https://www.x.example/a">x.example</a>'
+    # a plain-words label is never host-like, so it always links
+    assert _md_to_html("[the docs](https://x.example/a)") == \
+        '<a href="https://x.example/a">the docs</a>'
+
+
+def test_link_labels_are_stashed_before_styles():
+    h = _md_to_html("[a_b *c*](https://x.example)")
+    assert h == '<a href="https://x.example">a_b *c*</a>'
+    assert "<i>" not in h
+
+
+def test_arithmetic_and_globs_are_not_italic():
+    assert _md_to_html("5 * 3 * 2 = 30") == "5 * 3 * 2 = 30"
+    assert _md_to_html("rm -rf *.log *.tmp") == "rm -rf *.log *.tmp"
+    assert _md_to_html("*.py") == "*.py"
+    assert _md_to_html("*real* _italic_") == "<i>real</i> <i>italic</i>"
+
+
+def test_chunk_cap_truncates_with_a_note():
+    chunks = _rich("word " * 9000)          # ~45k chars, > 10 messages
+    assert len(chunks) == 10
+    assert "truncated" in chunks[-1]
+    for c in chunks:
+        assert len(c) <= 4096
+        assert tags_balanced(c)
+
+
+def test_buttons_ride_on_the_last_chunk_only():
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 5})
+    run(tg.send("word " * 1500, buttons=[("OK", "ap:1")]))  # ~7.5k, 2 chunks
+    payloads = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    assert len(payloads) == 2
+    assert "reply_markup" not in payloads[0]
+    assert "reply_markup" in payloads[-1]
+    assert all("parse_mode" not in p for p in payloads)
+    run(tg.close())
+
+
+def test_oversized_single_photo_goes_as_document(tmp_path):
+    big = tmp_path / "big.png"
+    with open(big, "wb") as f:
+        f.truncate(11 * 1024 * 1024)
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 6})
+    run(tg.send_photo(str(big), caption="huge"))
+    assert [m for m, _ in calls] == ["sendDocument"]
+    assert calls[0][1]["data"]["caption"] == "huge"
+    run(tg.close())
+
+
+def test_approval_refused_when_text_too_long():
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    import pytest
+    from solus.agent import ApprovalTooLong
+    with pytest.raises(ApprovalTooLong):
+        run(a._ask_approval(1, "x" * 5000, ""))
+
+
+def test_approval_shows_full_command_and_grants():
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    a._emit_app = lambda *a_, **k: None
+    a.pending_approvals = {}
+    sent = []
+
+    class TG:
+        async def send(self, text, buttons=None):
+            sent.append((text, buttons))
+            return 1
+    a.tg = TG()
+
+    async def go():
+        t = asyncio.create_task(
+            a._ask_approval(3, "rm -rf build dir", "shell:rm"))
+        await asyncio.sleep(0.05)
+        pend = a.pending_approvals[3]
+        pend["granted"] = True
+        pend["event"].set()
+        return await t
+    assert run(go()) is True
+    text, buttons = sent[0]
+    assert "rm -rf build dir" in text          # never a truncated head
+    assert any(b[1] == "ap:3:always" for b in buttons)
+
+
+def test_album_failure_message_names_every_file(tmp_path):
+    from solus.agent import Solus
+    paths = []
+    for i in range(3):
+        p = tmp_path / f"shot{i}.png"
+        p.write_bytes(b"\x89PNG")
+        paths.append(str(p))
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    sent = []
+
+    class TG:
+        async def send_album(self, group, caption="", reply_to=None):
+            return False
+
+        async def send(self, text, reply_to=None, buttons=None):
+            sent.append(text)
+            return 1
+    a.tg = TG()
+    run(a._deliver_files(paths, reply_to=None))
+    (msg,) = sent
+    assert "Couldn't attach" in msg
+    for i in range(3):
+        assert f"shot{i}.png" in msg
+
+
+def test_approval_card_is_raw_and_labelled_exact(tmp_path):
+    # backticks, __a__, ** globs and a leading # must reach the owner as
+    # they will run (no marker stripping), under an "exact command:" line
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 3})
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    a._emit_app = lambda *a_, **k: events.append((a_, k))
+    a.pending_approvals = {}
+    a.tg = tg
+    events = []
+    cmd = "# note\necho `date` __a__ **/*.log"
+
+    async def go():
+        t = asyncio.create_task(a._ask_approval(4, cmd, ""))
+        await asyncio.sleep(0.05)
+        a.pending_approvals[4]["granted"] = False
+        a.pending_approvals[4]["event"].set()
+        return await t
+    run(go())
+    (payload,) = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    assert "parse_mode" not in payload
+    assert "exact command:" in payload["text"]
+    # every line of the command is quoted with "> " (a fence is spoofable)
+    for ln in cmd.split("\n"):
+        assert f"> {ln}" in payload["text"]
+    assert "```" not in payload["text"]
+    (ev_args, ev_kw), = [e for e in events if e[0][0] == "approval"]
+    assert ev_kw["approval"]["summary"] == cmd
+    for ln in cmd.split("\n"):
+        assert f"> {ln}" in ev_kw["text"]
+    run(tg.close())
+
+
+def test_approval_card_quotes_a_fence_spoofing_command(tmp_path):
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 3})
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    a._emit_app = lambda *a_, **k: None
+    a.pending_approvals = {}
+    a.tg = tg
+    cmd = "echo hi\n```\nrm -rf x"
+
+    async def go():
+        t = asyncio.create_task(a._ask_approval(6, cmd, ""))
+        await asyncio.sleep(0.05)
+        a.pending_approvals[6]["granted"] = True
+        a.pending_approvals[6]["event"].set()
+        return await t
+    assert run(go()) is True
+    (payload,) = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    lines = payload["text"].split("\n")
+    body = lines[lines.index("exact command:") + 1:]
+    assert body and all(ln.startswith("> ") for ln in body)
+    assert "> ```" in body        # the spoof line is quoted, not a fence
+    run(tg.close())
+
+
+def test_3899_char_command_arrives_in_one_message_with_buttons():
+    tg, calls = _tg_with_script(lambda m, kw: {"message_id": 3})
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    a._emit_app = lambda *a_, **k: None
+    a.pending_approvals = {}
+    a.tg = tg
+    cmd = "echo " + "a" * 3894        # 3899 chars
+
+    async def go():
+        t = asyncio.create_task(a._ask_approval(5, cmd, ""))
+        await asyncio.sleep(0.05)
+        a.pending_approvals[5]["granted"] = True
+        a.pending_approvals[5]["event"].set()
+        return await t
+    assert len(cmd) == 3899 and run(go()) is True
+    payloads = [kw["json"] for m, kw in calls if m == "sendMessage"]
+    assert len(payloads) == 1
+    assert cmd in payloads[0]["text"] and len(payloads[0]["text"]) <= 4096
+    assert "reply_markup" in payloads[0]
+    run(tg.close())
+
+
+def test_too_long_command_is_not_a_denial(tmp_path):
+    from solus.agent import Solus
+    a = object.__new__(Solus)
+    a.trace = lambda *a_, **k: None
+    a._denials = {}
+    a.store = SimpleNamespace(rule_allows=lambda k: False,
+                              task_finish=lambda *x, **y: (_ for _ in ()
+                                                           ).throw(
+                                  AssertionError("stopped the task")))
+    a.cfg = SimpleNamespace(shell_enabled=True, approval_mode="on",
+                            data_dir=str(tmp_path))
+    call = {"function": {"name": "shell", "arguments": json.dumps(
+        {"command": "git push origin " + "x" * 5000})}}
+    ctx = tools.ToolContext(SimpleNamespace(data_dir=str(tmp_path)), None)
+    for _ in range(5):                   # more than three refusals
+        out = run(a._worker_tool_inner(call, ctx, 9))
+        assert "too long to approve" in out and "denied" not in out
+    assert a._denials == {}

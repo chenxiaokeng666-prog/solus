@@ -1,0 +1,303 @@
+"""N, AE, AF: memory upkeep that runs without the owner.
+
+N  nightly dream pass: once a day the light model reads recent daily notes
+   and tentative memories, and proposes a few durable facts to add and
+   stale tentative ones to drop. Additions are stored as tentative, drops
+   only touch tentative rows, both are capped. Never edits confirmed memory.
+AE step fold: old tool results in a model message list shrink to a short
+   stub, keeping every assistant/tool pairing valid for the API.
+AF post-compaction recovery: after history is compacted, a short system
+   note restates what was in flight (running tasks, upcoming reminders,
+   today's notes) so the agent does not lose its thread.
+
+No import of agent.py. dream() takes chat(messages) -> str (async).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+
+KV_DAY = "dream_last_day"
+KV_CURSOR = "dream_cursor"      # highest daily_notes.id already reviewed
+MAX_ADD = 5
+MAX_DROP = 5
+MAX_FACT = 240
+KINDS = ("fact", "preference", "project", "note", "lesson")
+
+SYSTEM = (
+    "You tidy an assistant's long-term memory overnight. Given recent daily "
+    "notes and tentative memories, reply with ONLY a JSON object: "
+    '{"add": [{"kind": "fact|preference|project|lesson", "text": "..."}], '
+    '"drop": [ids of tentative memories that are wrong, stale or '
+    "duplicates]}. Add only durable things the owner said or clearly "
+    "showed. At most 5 adds and 5 drops. Nothing to change: "
+    '{"add": [], "drop": []}.')
+
+
+def schema() -> list:
+    return []
+
+
+def tools() -> list:
+    return []
+
+
+# ---- N: nightly pass ----
+
+def _lst(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+def parse_proposal(text) -> dict:
+    """Tolerant JSON read; anything unusable becomes an empty proposal."""
+    empty = {"add": [], "drop": []}
+    t = (text or "").strip()
+    m = re.search(r"\{.*\}", t, re.S)
+    if not m:
+        return empty
+    try:
+        obj = json.loads(m.group(0))
+    except ValueError:
+        return empty
+    if not isinstance(obj, dict):
+        return empty
+    adds = []
+    for a in _lst(obj.get("add")):
+        if not isinstance(a, dict):
+            continue
+        kind = str(a.get("kind") or "fact").lower()
+        text_ = " ".join(str(a.get("text") or "").split())[:MAX_FACT]
+        if kind not in KINDS:
+            kind = "fact"
+        if len(text_) >= 8:
+            adds.append({"kind": kind, "text": text_})
+    drops = []
+    for d in _lst(obj.get("drop")):
+        if isinstance(d, int) and not isinstance(d, bool) and d >= 1:
+            drops.append(d)
+        elif isinstance(d, str) and d.isdigit() and int(d) >= 1:
+            drops.append(int(d))
+    return {"add": adds[:MAX_ADD], "drop": drops[:MAX_DROP]}
+
+
+def _tentative(store, limit: int = 40) -> list:
+    return store.db.execute(
+        "SELECT id, kind, text FROM memory WHERE status='tentative' AND "
+        "superseded_by IS NULL ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def _new_notes(store, cursor: int, limit: int = 60) -> list:
+    return store.db.execute(
+        "SELECT id, day, text FROM daily_notes WHERE id > ? ORDER BY id "
+        "LIMIT ?", (cursor, limit)).fetchall()
+
+
+def _recent_notes(store, days: int = 3, limit: int = 40) -> list:
+    days_ = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
+             for i in range(days)]
+    q = ",".join("?" * len(days_))
+    return store.db.execute(
+        f"SELECT day, text FROM daily_notes WHERE day IN ({q}) "
+        "ORDER BY id DESC LIMIT ?", (*days_, limit)).fetchall()
+
+
+def apply_proposal(store, prop: dict, source_message_id=None) -> dict:
+    """Append-only: new facts are tentative, tagged agent-trust and tied to
+    the newest message seen; stale tentative ones are retired (superseded),
+    never deleted or rewritten, and confirmed or pinned rows are untouched."""
+    added = dropped = 0
+    prop = {"add": list(prop.get("add") or [])[:MAX_ADD],
+            "drop": list(prop.get("drop") or [])[:MAX_DROP]}   # own caps
+    for a in prop["add"]:
+        if store.remember(a["kind"], a["text"], status="tentative",
+                          source="dream", trust="agent",
+                          source_message_id=source_message_id):
+            added += 1
+    for mid in prop["drop"]:
+        row = store.db.execute(
+            "SELECT id FROM memory WHERE id=? AND status='tentative' "
+            "AND pinned=0 AND superseded_by IS NULL", (mid,)).fetchone()
+        if row and store.supersede(mid, 0):
+            dropped += 1
+    return {"added": added, "dropped": dropped}
+
+
+async def dream(store, chat, today: str | None = None) -> dict:
+    """Run the pass at most once per local day, and only when there are
+    daily notes newer than the stored cursor (a quiet night costs no model
+    call). The cursor moves only after a good pass, so a failed call is
+    retried and a repeat never double-applies. Returns a result dict with
+    `ran` False and a `why` when skipped."""
+    today = today or time.strftime("%Y-%m-%d")
+    if store.kv_get(KV_DAY, "") == today:
+        return {"ran": False, "why": "already_ran"}
+    try:
+        cursor = int(store.kv_get(KV_CURSOR, "0") or 0)
+    except ValueError:
+        cursor = 0
+    notes = _new_notes(store, cursor)
+    if not notes:
+        # a quiet check is free, so it does not use up today: notes that
+        # arrive later the same day still get reviewed
+        return {"ran": False, "why": "nothing_to_review"}
+    tent = _tentative(store)
+    body = "Daily notes:\n" + "\n".join(
+        f"{r['day']}: {r['text']}" for r in notes) \
+        + "\n\nTentative memories:\n" + "\n".join(
+        f"[{r['id']}] {r['kind']}: {r['text']}" for r in tent)
+    try:
+        reply = await chat([{"role": "system", "content": SYSTEM},
+                            {"role": "user", "content": body}])
+    except Exception:
+        return {"ran": False, "why": "error"}   # retry on the next tick
+    # daily notes carry no message id, so the origin is unknown: NULL is
+    # honest, a guessed pointer would make audits wrong
+    res = apply_proposal(store, parse_proposal(reply), None)
+    store.kv_set(KV_CURSOR, str(notes[-1]["id"]))
+    store.kv_set(KV_DAY, today)
+    return {"ran": True, **res}
+
+
+# ---- AE: step fold ----
+
+def fold_steps(messages: list, keep_recent: int = 6,
+               stub_chars: int = 160) -> list:
+    """Return a copy of an OpenAI-style message list where tool results
+    older than the last `keep_recent` tool results are cut to a stub.
+    Roles, tool_call ids and ordering are untouched, so the list stays a
+    valid conversation. Idempotent."""
+    tool_idx = [i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "tool"]
+    old = set(tool_idx[:-keep_recent] if keep_recent > 0 else tool_idx)
+    out = []
+    for i, m in enumerate(messages):
+        if i in old:
+            c = m.get("content")
+            c = c if isinstance(c, str) else json.dumps(c)
+            if len(c) > stub_chars and not c.startswith("[folded]"):
+                m = dict(m)
+                m["content"] = (f"[folded] {c[:stub_chars].rstrip()}"
+                                f" ... ({len(c)} chars)")
+        out.append(m)
+    return out
+
+
+# ---- AF: post-compaction recovery ----
+
+def recovery_note(store, now: float | None = None) -> str:
+    """A system message for right after compaction: what is in flight.
+    Empty string when there is nothing worth restating."""
+    now = now or time.time()
+    parts = []
+    running = [t for t in store.tasks(10) if t["status"] == "running"]
+    for t in running[:5]:
+        parts.append(f"- running task: {t['title']} "
+                     f"({int((now - t['created']) / 60)}m so far)")
+    for r in store.reminders_upcoming(3):
+        parts.append("- reminder "
+                     + time.strftime("%a %H:%M", time.localtime(r["due"]))
+                     + f": {r['text']}")
+    try:
+        for c in store.commitments("open", 5):
+            due = (" (due " + time.strftime("%a %H:%M",
+                   time.localtime(c["due"])) + ")") if c["due"] else ""
+            parts.append(f"- promised: {c['text']}{due}")
+    except Exception:
+        pass
+    for n in store.daily_notes_recent()[-4:]:
+        parts.append(f"- note {n}")
+    if not parts:
+        return ""
+    return ("Context was just compacted. Still in flight:\n"
+            + "\n".join(parts)
+            + "\nContinue from here; do not restart finished work.")
+
+
+PROBE_PROMPT = (
+    "For each numbered fact about a person, write ONE short question a "
+    "friend might ask that this fact answers, using different words than "
+    "the fact (no copying of its key nouns). Reply with ONLY a JSON list of "
+    "strings, one question per fact, same order.\n")
+
+
+def parse_probe(text, n: int) -> list:
+    m = re.search(r"\[.*\]", str(text or ""), re.S)
+    if not m:
+        return []
+    try:
+        arr = json.loads(m.group(0))
+    except ValueError:
+        return []
+    if not isinstance(arr, list):
+        return []
+    return [" ".join(str(x).split())[:200] if isinstance(x, str) else ""
+            for x in arr[:n]]
+
+
+async def paraphrase_probe(store, chat, facts: int = 8,
+                           min_rate: float = 0.6) -> dict:
+    """Weekly check that recall still finds a fact when the question uses
+    other words. One model call. A low hit rate means word search is not
+    enough and embeddings are worth revisiting (flag `revisit`)."""
+    rows = store.db.execute(
+        "SELECT id, text FROM memory WHERE status='confirmed' AND "
+        "superseded_by IS NULL AND kind != 'session' ORDER BY id DESC "
+        "LIMIT 200").fetchall()
+    if not rows:
+        return {"ran": False, "why": "no_facts"}
+    # a different slice each week, same slice for the same week
+    wk = int(time.time() // (7 * 86400))
+    pick = [rows[(wk * 7 + i * 13) % len(rows)] for i in range(min(facts, len(rows)))]
+    uniq = {r["id"]: r for r in pick}
+    pick = list(uniq.values())
+    prompt = PROBE_PROMPT + "\n".join(
+        f"{i + 1}. {r['text']}" for i, r in enumerate(pick))
+    try:
+        reply = await chat([{"role": "user", "content": prompt}])
+    except Exception as e:
+        return {"ran": False, "why": "model_error:" + type(e).__name__}
+    qs = parse_probe(reply, len(pick))
+    tested = hits = 0
+    for r, q in zip(pick, qs):
+        if len(q) < 8:
+            continue
+        tested += 1
+        got = store.recall(q, limit=8, dated=False)
+        if any(r["text"].strip().lower() in g.lower() for g in got):
+            hits += 1
+    if not tested:
+        return {"ran": False, "why": "no_questions"}
+    rate = hits / tested
+    out = {"ran": True, "tested": tested, "hits": hits,
+           "rate": round(rate, 2), "revisit": rate < min_rate,
+           "ts": time.time()}
+    store.kv_set("paraphrase_probe", json.dumps(out))
+    return out
+
+
+def register(app):
+    """One-line hook: app.dream_pass is an async callable the nightly loop
+    awaits; app.fold_steps and app.recovery_note are plain helpers."""
+    import sys
+    mod = sys.modules[__name__]
+
+    async def chat(msgs):
+        m = await app.llm.chat(msgs, max_tokens=500, light=True, task="memory",
+                               background=True)
+        return m.get("content") or ""
+
+    async def dream_pass():
+        return await dream(app.store, chat)
+
+    async def probe_pass():
+        c = app.cfg
+        return await paraphrase_probe(app.store, chat, c.probe_facts,
+                                      c.probe_min_rate)
+
+    app.probe_pass = probe_pass
+    app.dream_pass = dream_pass
+    app.fold_steps = mod.fold_steps
+    app.recovery_note = lambda: recovery_note(app.store)
+    return app.dream_pass

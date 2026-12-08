@@ -1,0 +1,269 @@
+"""WhatsApp history import: parser, staging, batches, resume, API."""
+import asyncio, base64, io, json, time, zipfile
+import pytest
+from solus import waimport as W
+from solus.config import Config, Provider
+from solus.store import Store
+
+ANDROID = """12/31/23, 9:41 PM - Messages and calls are end-to-end encrypted.
+12/31/23, 9:41 PM - Asha: my sister Meera lives in Goa
+and works at a bank
+12/31/23, 9:42 PM - Cormac: I'm moving to Pune in March
+1/2/24, 10:05 AM - Asha: <Media omitted>
+1/2/24, 10:06 AM - Cormac: ok
+1/3/24, 11:00 PM - Asha: my password is hunter2hunter2 lol
+"""
+IOS = """[31/12/2023, 21:41:05] Asha: planning a trip to Jaipur
+[01/01/2024, 08:00:00] Cormac: I prefer window seats always
+"""
+
+
+def cfg(**kw):
+    c = Config(telegram_token_env="T", allowed_users=[1],
+               providers=[Provider(name="p", base_url="https://x",
+                                   api_key_env="K", model="m")])
+    c.import_pace_s = 0
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def test_parse_android_ios_and_order():
+    r = W.parse(ANDROID)
+    assert r["order"] == "mdy" and r["system"] == 1 and r["skipped"] == 1
+    assert [m["sender"] for m in r["messages"]] == ["Asha", "Cormac", "Cormac", "Asha"]
+    assert "works at a bank" in r["messages"][0]["text"]       # continuation joined
+    assert time.localtime(r["messages"][0]["ts"])[:3] == (2023, 12, 31)
+    i = W.parse(IOS)
+    assert i["order"] == "dmy" and len(i["messages"]) == 2
+    assert time.localtime(i["messages"][0]["ts"])[3] == 21
+    # ambiguous dates use the default
+    amb = "01/02/24, 9:00 AM - A: hello there friend\n"
+    assert W.parse(amb, "dmy")["order"] == "dmy" and W.parse(amb, "mdy")["order"] == "mdy"
+    # junk and empty never raise
+    for junk in ("", "garbage\n\x00\x01", "[bad] x", None):
+        assert W.parse(junk)["messages"] == []
+
+
+def test_read_export_zip_and_bad():
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("WhatsApp Chat with Asha.txt", IOS)
+    assert "Jaipur" in W.read_export(z.getvalue())
+    assert "Jaipur" in W.read_export(("\ufeff" + IOS).encode())
+    with pytest.raises(ValueError):
+        W.read_export(b"PK\x03\x04notazip")
+    e = io.BytesIO()
+    with zipfile.ZipFile(e, "w") as f:
+        f.writestr("pic.jpg", "x")
+    with pytest.raises(ValueError):
+        W.read_export(e.getvalue())
+
+
+def test_stage_start_validation(tmp_path):
+    st = Store(str(tmp_path))
+    with pytest.raises(ValueError):
+        W.stage(st, b"hello there")
+    out = W.stage(st, ANDROID.encode(), "Asha chat")
+    assert out["status"] == "staged" and out["total"] == 4
+    assert {s["name"] for s in out["senders"]} == {"Asha", "Cormac"}
+    with pytest.raises(ValueError):
+        W.start(st, out["id"], "Nobody", approve=True)
+    assert W.start(st, out["id"], "Cormac", approve=True)["status"] == "running"
+    with pytest.raises(ValueError):
+        W.start(st, out["id"], "Cormac", approve=True)          # already running
+
+
+def _chat(facts_by_call, calls):
+    async def chat(msgs):
+        calls.append(msgs[0]["content"])
+        i = len(calls) - 1
+        return json.dumps(facts_by_call[min(i, len(facts_by_call) - 1)])
+    return chat
+
+
+def test_batches_attribution_trust_and_cleanup(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, ANDROID.encode())
+    W.start(st, out["id"], "Cormac", approve=True)
+    calls = []
+    facts = [[{"kind": "fact", "text": "Asha's sister Meera lives in Goa", "who": "Asha"},
+              {"kind": "plan", "text": "Cormac is moving to Pune in March", "who": "owner"},
+              {"kind": "fact", "text": "password is hunter2hunter2 for the bank", "who": "Asha"}]]
+    asyncio.run(W.drive(st, _chat(facts, calls), cfg(import_batch_messages=10)))
+    imp = W.get(st, out["id"])
+    assert imp["status"] == "done" and imp["done"] == 4 and imp["facts"] == 2
+    assert "OWNER: I'm moving to Pune" in calls[0] and "Asha: my sister" in calls[0]
+    assert "hunter2hunter2" not in calls[0]                     # masked before the call
+    rows = {r["text"]: r for r in st.db.execute("SELECT * FROM memory")}
+    a = rows["Asha's sister Meera lives in Goa"]
+    b = rows["Cormac is moving to Pune in March"]
+    assert (a["status"], a["trust"], a["source"]) == ("tentative", "peer", "whatsapp_import")
+    assert (b["status"], b["trust"]) == ("tentative", "owner")
+    assert not any("hunter2" in t for t in rows)                # secret fact dropped
+    assert st.db.execute("SELECT count(*) FROM import_msgs").fetchone()[0] == 0   # raw purged
+    # nothing leaked into the live chat
+    assert st.db.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+
+
+def test_resume_after_kill_no_double_apply(tmp_path):
+    big = "\n".join(f"1/{(i % 28) + 1}/24, 9:{i % 60:02d} AM - {'Cormac' if i % 2 else 'Asha'}: message number {i} about plans"
+                    for i in range(25))
+    st = Store(str(tmp_path))
+    out = W.stage(st, big.encode())
+    W.start(st, out["id"], "Cormac", approve=True)
+    calls = []
+    c = cfg(import_batch_messages=10)
+    n = {"k": 0}
+
+    async def chat(msgs):
+        n["k"] += 1
+        if n["k"] == 2:
+            raise asyncio.CancelledError()               # the process dies mid-import
+        calls.append(1)
+        return json.dumps([{"kind": "fact", "text": f"fact from batch {n['k']} here", "who": "owner"}])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(W.drive(st, chat, c))
+    assert W.get(st, out["id"])["done"] == 10                    # batch 1 committed, 2 not
+    # restart
+    st2 = Store(str(tmp_path))
+    assert W.boot_recover(st2, True) == [out["id"]]
+    asyncio.run(W.drive(st2, _chat([[{"kind": "fact", "text": "later fact one here", "who": "owner"}]], []), c))
+    imp = W.get(st2, out["id"])
+    assert imp["status"] == "done" and imp["done"] == 25
+    assert W.boot_recover(st2, True) == []
+    # auto_resume off: interrupted, not running
+    st3 = Store(str(tmp_path / "b"))
+    o3 = W.stage(st3, big.encode()); W.start(st3, o3["id"], "Cormac", approve=True)
+    W.boot_recover(st3, False)
+    assert W.get(st3, o3["id"])["status"] == "interrupted"
+
+
+def test_failure_pauses_with_error_and_caps(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, ANDROID.encode()); W.start(st, out["id"], "Cormac", approve=True)
+
+    async def boom(m):
+        raise RuntimeError("provider down")
+    asyncio.run(W.drive(st, boom, cfg(import_retries=1)))
+    imp = W.get(st, out["id"])
+    assert imp["status"] == "paused" and "provider down" in imp["error"] and imp["done"] == 0
+    # fact cap
+    out2 = W.stage(st, ANDROID.encode()); W.start(st, out2["id"], "Cormac", approve=True)
+    many = [{"kind": "fact", "text": f"distinct fact number {i} here", "who": "owner"} for i in range(5)]
+    asyncio.run(W.drive(st, _chat([many], []), cfg(import_max_facts=2, import_facts_per_batch=8)))
+    assert W.get(st, out2["id"])["facts"] == 2
+    # garbage model output adds nothing and still finishes
+    out3 = W.stage(st, IOS.encode()); W.start(st, out3["id"], "Cormac", approve=True)
+    async def junk(m): return "I cannot do that"
+    asyncio.run(W.drive(st, junk, cfg()))
+    assert W.get(st, out3["id"])["status"] == "done" and W.get(st, out3["id"])["facts"] == 0
+
+
+def test_pause_cancel(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, ANDROID.encode()); W.start(st, out["id"], "Cormac", approve=True)
+    assert W.pause(st, out["id"])["status"] == "paused"
+    asyncio.run(W.drive(st, _chat([[]], []), cfg()))           # nothing running
+    assert W.get(st, out["id"])["done"] == 0
+    assert W.cancel(st, out["id"])["status"] == "cancelled"
+    assert st.db.execute("SELECT count(*) FROM import_msgs").fetchone()[0] == 0
+    with pytest.raises(ValueError):
+        W.start(st, out["id"], "Cormac", approve=True)
+
+
+def test_config_knobs_validate():
+    c = cfg(); c.validate_ok = True
+    for k, bad in (("import_batch_messages", 0), ("import_batch_chars", 10),
+                   ("import_retries", 0), ("import_date_order", "x")):
+        c = cfg(**{k: bad})
+        c.app_api = True
+        with pytest.raises(ValueError, match="import"):
+            c.validate()
+
+
+def test_char_cap_splits_batches_without_skipping(tmp_path):
+    lines = "\n".join(f"1/{i + 1}/24, 9:00 AM - Asha: line {i} " + "word " * 80 for i in range(12))
+    st = Store(str(tmp_path))
+    out = W.stage(st, lines.encode()); W.start(st, out["id"], "Asha", approve=True, date_order="dmy")
+    calls = []
+    asyncio.run(W.drive(st, _chat([[]], calls), cfg(import_batch_messages=100, import_batch_chars=3000)))
+    assert len(calls) > 1 and W.get(st, out["id"])["status"] == "done"
+    seen = "".join(calls)
+    assert all(f"line {i} " in seen for i in range(12))        # every line reached a call
+
+
+AMBIG = "01/02/24, 9:00 AM - Asha: I start my new job on Monday\n02/03/24, 9:05 AM - Cormac: congrats on the job\n"
+
+
+def test_ambiguous_dates_need_a_choice_and_redate(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, AMBIG.encode())
+    assert out["dates_ambiguous"] is True
+    with pytest.raises(ValueError, match="approval"):
+        W.start(st, out["id"], "Cormac")
+    with pytest.raises(ValueError, match="date_order"):
+        W.start(st, out["id"], "Cormac", approve=True)
+    first_dmy = out["first_ts"]
+    W.start(st, out["id"], "Cormac", approve=True, date_order="mdy")
+    imp = W.get(st, out["id"])
+    assert imp["date_order"] == "mdy" and not imp["dates_ambiguous"]
+    assert time.localtime(imp["first_ts"])[1:3] == (1, 2) and imp["first_ts"] != first_dmy
+
+
+def test_facts_keep_original_dates_and_never_supersede(tmp_path):
+    st = Store(str(tmp_path))
+    live = st.remember("fact", "Cormac lives in Mumbai", trust="owner")
+    out = W.stage(st, ANDROID.encode()); W.start(st, out["id"], "Cormac", approve=True)
+    facts = [[{"kind": "fact", "text": "Cormac lives in Pune now", "who": "owner", "date": "2023-12-31"},
+              {"kind": "fact", "text": "Meera works at a bank in Goa", "who": "Asha", "date": "2030-01-01"}]]
+    asyncio.run(W.drive(st, _chat(facts, []), cfg()))
+    r = st.db.execute("SELECT ts, source FROM memory WHERE text='Cormac lives in Pune now'").fetchone()
+    assert time.localtime(r["ts"])[:3] == (2023, 12, 31) and r["source"] == "whatsapp_import"
+    r2 = st.db.execute("SELECT ts FROM memory WHERE text LIKE 'Meera works%'").fetchone()
+    assert time.localtime(r2["ts"])[:3] != (2030, 1, 1)           # out-of-range date ignored
+    assert st.db.execute("SELECT superseded_by FROM memory WHERE id=?", (live,)).fetchone()[0] is None
+    assert st.db.execute("SELECT status FROM memory WHERE id=?", (live,)).fetchone()[0] == "confirmed"
+
+
+def test_reimport_is_idempotent_and_receipt(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, ANDROID.encode()); W.start(st, out["id"], "Cormac", approve=True)
+    f = [[{"kind": "fact", "text": "Meera lives in Goa for work", "who": "Asha", "date": "2023-12-31"}]]
+    asyncio.run(W.drive(st, _chat(f, []), cfg()))
+    rc = W.get(st, out["id"])["receipt"]
+    assert rc["facts_stored"] == 1 and rc["system_lines"] == 1
+    assert rc["media_or_deleted_skipped"] == 1 and rc["withheld_secret"] == 1
+    again = W.stage(st, ANDROID.encode())
+    assert again["total"] == 0 and again["receipt"]["duplicates"] == 4 and "warning" in again
+    # a re-run of the same fact is a no-op in memory
+    o2 = W.stage(st, ANDROID.replace("Meera", "Meera").encode())
+    assert st.db.execute("SELECT count(*) FROM memory WHERE source='whatsapp_import'").fetchone()[0] == 1
+
+
+def test_forget_scrubs_import_rows(tmp_path):
+    st = Store(str(tmp_path))
+    out = W.stage(st, ANDROID.encode())
+    st.remember("fact", "Meera lives in Goa near the beach", source="whatsapp_import", trust="peer")
+    rep = st.forget_now("Meera Goa")
+    assert rep["removed"]["memories"] == 1 and rep["removed"]["history"] >= 1
+    assert st.db.execute("SELECT count(*) FROM import_msgs WHERE text LIKE '%Meera%'").fetchone()[0] == 0
+    assert st.recall("Meera Goa") == []
+
+
+def test_peer_and_import_never_confirmed(tmp_path):
+    st = Store(str(tmp_path))
+    i = st.remember("fact", "Asha says the sky is green", status="confirmed", source="whatsapp_import", trust="peer")
+    j = st.remember("fact", "Cormac likes tea a lot", status="confirmed", source="whatsapp_import", trust="owner")
+    for x in (i, j):
+        assert st.db.execute("SELECT status FROM memory WHERE id=?", (x,)).fetchone()[0] == "tentative"
+
+
+def test_cjk_and_dotted_headers():
+    de = "31.12.23, 21:41 - Hans: wir fahren nach Berlin\n"
+    iso = "2023-12-31, 21:41 - Li: see you soon\n"
+    cjk = "2023/12/31 下午9:41 - Wang: 明天见面\n"
+    assert W.parse(de)["messages"][0]["sender"] == "Hans"
+    assert W.parse(iso)["order"] == "ymd"
+    m = W.parse(cjk)["messages"]
+    assert m and time.localtime(m[0]["ts"])[3] == 21

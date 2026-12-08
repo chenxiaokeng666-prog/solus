@@ -1,0 +1,163 @@
+# solus config. Copy to config.yaml and fill in.
+# Secrets (bot token, API keys) are environment variables, never this file.
+
+telegram:
+  enabled: false                # master switch; Telegram is off unless true
+  token_env: SOLUS_TG_TOKEN     # env var holding the BotFather token
+  allowed_users: []                  # optional: your Telegram user ID(s). Empty: the bot gives you a pairing code, approve it in the app.
+
+# Domain policy for every fetch and page open. Deny wins; a rule covers its
+# subdomains. Empty allow means any public host. SOLUS_NET_ALLOW / SOLUS_NET_DENY
+# (comma lists) add to these.
+net:
+  allow: []
+  deny: []
+
+# Secrets the model never sees: put them in data/secrets.json (chmod 600) as
+# {"NAME": {"value": "...", "hosts": ["example.com"]}}. The model writes
+# {{secret:NAME}} in browser_fill or browser_type; the value is filled in code,
+# only on those hosts, and scrubbed from every reply.
+services:
+  app_api: true                 # the phone app talks to Solus on loopback
+
+# Provider chain, tried in order. On 429 a provider cools down and the next
+# one takes the turn. Any OpenAI-compatible /chat/completions endpoint works.
+# rpm/tpm/rpd/tpd enforce a budget YOU set locally. rpm 0 means unknown: the
+# pace then starts at limits.pace_start_rpm and is learned at runtime (a 429
+# cuts it, a run of successes eases it up). Nothing here assumes a vendor limit.
+providers:
+  # ACTIVE: NIM two-account pool. 429s rotate to the other account and cool
+  # down per key, honoring Retry-After. 2+ NIM accounts also auto-scale
+  # a CAPPED worker count to total configured rpm // limits.rpm_per_worker
+  # (see limits.workers_max). With no cap (default) there is nothing to scale.
+  - name: nim-main                         # 40 RPM/account
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: NVIDIA_API_KEY            # his key
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    max_tokens: 4096
+    context: 131072                        # trim oldest turns beyond this
+    rpm: 35                                # headroom under the tier
+    account: nim-personal                  # quota group: one 40 RPM tier per key
+    cooldown_429: 60
+  - name: nim-skills                       # second account (skills-test key)
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: NVIDIA_API_KEY_2
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    max_tokens: 4096
+    context: 131072
+    rpm: 35
+    account: nim-skills-test
+    cooldown_429: 60
+  - name: nim-vision                       # photos need a vision model
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: NVIDIA_API_KEY
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    vision: true
+    rpm: 35
+    account: nim-personal
+
+  # INACTIVE for now: kept for later, disabled by config (enabled: false).
+  # Flip to true and set the key to re-enable; the chain walks them in order.
+  - name: groq-main                        # free: 30 RPM, 200K tok/day
+    enabled: false
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    model: openai/gpt-oss-120b
+    max_tokens: 4096
+    rpm: 28                                # headroom under the tier
+    tpd: 190000
+    cooldown_429: 60
+  - name: zai-45-flash                     # Z.ai GLM-4.5-Flash: 2 in flight max,
+    enabled: false
+    base_url: https://api.z.ai/api/paas/v4 # reasoning model, no RPM cap published
+    api_key_env: ZAI_API_KEY
+    model: glm-4.5-flash
+    light: true                            # fast lane for simple steps
+    max_tokens: 4096                       # reasoning models need 500+
+    max_inflight: 2
+  - name: zai-47-flash                     # GLM-4.7-Flash: 1 in flight max
+    enabled: false
+    base_url: https://api.z.ai/api/paas/v4
+    api_key_env: ZAI_API_KEY
+    model: glm-4.7-flash
+    max_tokens: 4096
+    max_inflight: 1
+  - name: openrouter-free                  # free: 20 RPM, 50 req/day
+    enabled: false
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    model: meta-llama/llama-3.3-70b-instruct:free
+    context: 131072
+    rpm: 16
+    rpd: 48
+  - name: kilo-free                        # anonymous :free, 200 req/hour per IP
+    enabled: false
+    base_url: https://ai-gateway.kilo.ai/api/v1
+    api_key_env: KILO_API_KEY              # unused: keyless
+    keyless: true
+    model: kilo-auto/free
+    rpm: 3
+
+# asr:
+#   name: nim-asr
+#   base_url: https://integrate.api.nvidia.com/v1
+#   api_key_env: NVIDIA_API_KEY
+#   model: nvidia/parakeet-ctc-1.1b-asr   # set to an ASR model your key can call
+
+limits:
+  workers: 0            # 0 = no fixed cap (default). Set 1 or more to cap background tasks;
+                        # extras queue behind the cap, never fail. If the phone gets hot or
+                        # RAM-tight, try 2 (or 1).
+  llm_max_concurrent: 0 # simultaneous model calls; 0 = no cap (learned pace guards the rate)
+  workers_max: 8        # ceiling for the NIM-pool auto-scale (only when workers >= 1)
+  rpm_per_worker: 6     # capped pools: auto-scale = total configured rpm // this
+  pace_start_rpm: 20    # calls/min a provider with no rpm starts at
+  pace_floor_rpm: 2     # a 429 never cuts the learned pace below this
+  pace_down: 0.5        # pace x this after a 429
+  pace_down_gap_s: 30   # at most one cut per this many seconds (a burst of 429s counts once)
+  pace_up: 1.25         # pace x this after pace_ok_streak successes in a row
+  pace_ok_streak: 10
+  front_max_steps: 8
+  worker_max_steps: 25
+  history: 30
+  shell_timeout: 120
+  reminder_poll: 20
+
+# Optional: periodic self-review. Solus wakes, looks at tasks/reminders, and
+# only messages you if something needs attention. 0 = off (default).
+# heartbeat_minutes: 360
+
+paths:
+  data: ./data
+
+timezone: Asia/Calcutta
+
+# Memory and summary knobs (all optional, defaults shown)
+memory:
+  roll_every: 30        # new messages past the history window before the chat is re-summarised
+  summary_cap: 2500     # chars of running summary kept in every prompt
+  dream_max_add: 5      # nightly pass: new tentative facts per night
+  dream_max_drop: 5     # nightly pass: stale tentative facts retired per night
+  dream_max_fact: 240   # chars per nightly fact
+  constraints_max: 50   # standing rules the owner can keep
+  memfile_versions: 30  # backups kept per memory file
+  recall_limit: 8       # facts pulled into a prompt per recall
+  nightly_hour: 3       # local hour for the nightly prune and dream; -1 = never
+  nightly_catch_up: true  # run later the same day if that hour was missed
+  nightly_dream: true   # the memory dream pass inside the nightly run
+  nightly_poll_s: 1800  # seconds between clock checks
+  probe_enabled: true   # weekly paraphrase recall probe (one model call a week)
+  probe_facts: 8        # facts tested per probe
+  probe_min_rate: 0.6   # below this hit rate the probe flags embeddings as worth revisiting
+
+# WhatsApp history import (all optional, defaults shown)
+import:
+  batch_messages: 150   # chat lines per model call
+  batch_chars: 12000    # and at most this many characters per call
+  pace_s: 2.0           # minimum gap between batches, on top of provider pacing
+  retries: 3            # tries per batch before the import pauses
+  facts_per_batch: 8
+  max_facts: 2000       # most facts one import may add
+  keep_raw: false       # keep the staged chat lines after the import
+  auto_resume: true     # continue a running import after a restart
+  date_order: dmy       # placeholder when a file's dates are ambiguous (the owner still chooses)

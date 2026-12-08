@@ -1,0 +1,1466 @@
+"""Provider chain: OpenAI-compatible chat completions with failover.
+
+Free tiers rate-limit hard (429). The chain walks the configured providers
+in order, skipping any in cooldown, and remembers which one answered so a
+conversation stays on one model while it is healthy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import contextlib
+import contextvars
+import json
+import re
+import random
+import time
+
+from .providerenv import label_for as _label_for
+
+import httpx
+
+from .config import Config, Provider
+
+
+def _est_tokens(text: str) -> int:
+    """Rough token estimate: ~4 chars/token for Latin, ~1.5 for CJK."""
+    if text.isascii():            # fast path: no CJK possible
+        return len(text) // 4 + 1
+    latin = cjk = 0
+    for ch in text:
+        o = ord(ch)
+        if (0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF
+                or 0x3040 <= o <= 0x30FF or 0xAC00 <= o <= 0xD7AF
+                or 0xF900 <= o <= 0xFAFF or 0xFF00 <= o <= 0xFFEF):
+            cjk += 1
+        else:
+            latin += 1
+    return int(latin / 4 + cjk / 1.5) + 1
+
+
+def _msg_tokens(m: dict) -> int:
+    n = 4  # per-message framing overhead
+    c = m.get("content")
+    if isinstance(c, str):
+        n += _est_tokens(c)
+    elif isinstance(c, list):
+        for part in c:
+            if isinstance(part, dict) and part.get("type") == "text":
+                n += _est_tokens(part.get("text") or "")
+            else:
+                n += 1000      # image part
+    if m.get("tool_calls"):
+        n += _est_tokens(json.dumps(m["tool_calls"]))
+    return n
+
+
+def _prune_old_results(messages: list, keep_tail: int = 6,
+                       min_chars: int = 400, keep_images: int = 2) -> list:
+    """Cheap first pass before dropping turns: tool results older than
+    the last keep_tail messages shrink to a short placeholder (head plus
+    size), and all but the last keep_images image parts become a text
+    marker. Pairing is untouched, so no sanitize is needed. Returns a
+    new list; the input is never mutated."""
+    n = len(messages)
+    cut = max(n - keep_tail, 0)
+    out = []
+    for i, m in enumerate(messages):
+        if i < cut and m.get("role") == "tool":
+            c = m.get("content")
+            if isinstance(c, str) and len(c) > min_chars:
+                head = " ".join(c[:160].split())
+                m = dict(m)
+                m["content"] = (f"[old result pruned, {len(c)} chars] "
+                                + head)
+        out.append(m)
+    seen = 0
+    for i in range(len(out) - 1, -1, -1):
+        c = out[i].get("content")
+        if not isinstance(c, list):
+            continue
+        new, changed = [], False
+        for part in reversed(c):
+            if isinstance(part, dict) and part.get("type") != "text":
+                seen += 1
+                if seen > keep_images:
+                    part = {"type": "text", "text": "[old screenshot removed]"}
+                    changed = True
+            new.append(part)
+        if changed:
+            out[i] = dict(out[i])
+            out[i]["content"] = list(reversed(new))
+    return out
+
+
+# a provider with no declared window still gets trimmed: unknown must not
+# mean unlimited, or a long chat ends in a provider "context too long" error
+DEFAULT_CONTEXT = 32000
+
+
+def _fit_messages(messages: list, tools: list | None, reserve: int,
+                  context: int) -> tuple:
+    """Proactive context-budget trim (PicoClaw context_budget.go): if the
+    request estimate exceeds the model's window, drop oldest COMPLETE turns
+    and recheck after each drop. A turn starts at a user message and runs
+    to the next user message, so an assistant message is never split from
+    its tool_calls or their tool results. The system prompt and the final
+    (current) turn always stay."""
+    fixed = _est_tokens(json.dumps(tools or [])) + max(reserve, 256)
+    budget = max(context - fixed, 256)
+    total = sum(_msg_tokens(m) for m in messages)
+    if total <= budget * 0.6:
+        return messages, 0
+    pruned = _prune_old_results(messages)
+    ptotal = sum(_msg_tokens(m) for m in pruned)
+    if ptotal <= budget:
+        return (pruned if pruned != messages else messages), 0
+    messages, total = pruned, ptotal
+    msgs = list(messages)
+    head = 1 if msgs and msgs[0].get("role") == "system" else 0
+    dropped = 0
+    digest_parts: list[str] = []
+
+    def drop_oldest(keep_from: int, collect: bool) -> None:
+        """Drop whole oldest turns in one pass (linear: turn bounds are
+        found once, not after every drop) until the total fits or only
+        the current turn is left."""
+        nonlocal msgs, total, dropped
+        bounds = [i for i in range(keep_from, len(msgs))
+                  if msgs[i].get("role") == "user"]
+        if len(bounds) <= 1:
+            return
+        cut = bounds[0]
+        k = 0
+        while total > budget and k + 1 < len(bounds):
+            lo, hi = bounds[k], bounds[k + 1]
+            if collect:
+                digest_parts.append(_turn_digest(msgs[lo:hi]))
+            total -= sum(_msg_tokens(m) for m in msgs[lo:hi])
+            cut = hi
+            k += 1
+            dropped += 1
+        if k:
+            msgs = msgs[:bounds[0]] + msgs[cut:]
+
+    drop_oldest(head, True)
+    msgs = _sanitize_tool_pairs(msgs)
+    if dropped:
+        # summarizing compaction: the dropped turns live on as a one-
+        # line-each digest right after the system prompt, so context is
+        # condensed rather than silently lost
+        joined = "\n".join(digest_parts)
+        if len(joined) > 1200:
+            joined = "..." + joined[-1200:]
+        # a user-role note, never a second system message: providers
+        # reject system-not-first, which wedged every later worker call
+        digest = {"role": "user",
+                  "content": "Earlier turns in this chat, condensed for "
+                             "space:\n" + joined}
+        msgs.insert(head, digest)
+        total += _msg_tokens(digest)
+        # a digest that itself overflows keeps dropping complete turns
+        # (those are lost outright, same as before)
+        drop_oldest(head + 1, False)
+    if total > budget:
+        # the current turn alone is too big (one huge page or file read):
+        # shrink its largest results to head + tail, never the last user ask
+        msgs, total = _shrink_big(msgs, head, total, budget)
+    return msgs, dropped
+
+
+def _shrink_big(msgs: list, head: int, total: int, budget: int) -> tuple:
+    """Last resort when only the current turn is left and it still does
+    not fit: cut the longest string contents (tool results first) to a
+    head and a tail with a marker, largest first, until it fits. System
+    prompt and the user's own words are left alone."""
+    msgs = [dict(m) for m in msgs]
+    last_user = max((i for i, m in enumerate(msgs)
+                     if m.get("role") == "user"), default=-1)
+    for _ in range(40):
+        if total <= budget:
+            break
+        cands = [(len(m["content"]), i) for i, m in enumerate(msgs)
+                 if i >= head and i != last_user
+                 and isinstance(m.get("content"), str)
+                 and len(m["content"]) > 2000]
+        if not cands:
+            break
+        n, i = max(cands)
+        over_chars = int((total - budget) * 4) + 400
+        keep = max(n - over_chars, 1200)
+        if keep >= n:
+            keep = n // 2
+        c = msgs[i]["content"]
+        h = int(keep * 0.7)
+        msgs[i]["content"] = (c[:h] + f"\n[... {n - keep} chars cut to fit "
+                              "the context window ...]\n" + c[n - (keep - h):])
+        total = sum(_msg_tokens(m) for m in msgs)
+    return msgs, total
+
+
+def _sanitize_tool_pairs(msgs: list) -> list:
+    """Repair tool-call pairing after any trim: a tool result without its
+    assistant's tool_calls is dropped; an assistant whose tool_calls got
+    no result keeps its content but loses the calls. Providers 400 on
+    either orphan, and one bad request then fails every later turn."""
+    answered = set()
+    for m in msgs:
+        if m.get("role") == "tool" and m.get("tool_call_id"):
+            answered.add(m["tool_call_id"])
+    out = []
+    produced = set()
+    for m in msgs:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            calls = [c for c in m["tool_calls"]
+                     if c.get("id") in answered]
+            if len(calls) != len(m["tool_calls"]):
+                m = dict(m)
+                if calls:
+                    m["tool_calls"] = calls
+                else:
+                    m = {k: v for k, v in m.items() if k != "tool_calls"}
+                    if not (m.get("content") or "").strip():
+                        m["content"] = "(tool calls omitted)"
+            produced.update(c.get("id") for c in calls)
+            out.append(m)
+        elif role == "tool":
+            if m.get("tool_call_id") in produced:
+                out.append(m)
+        else:
+            out.append(m)
+    return out
+
+
+def _turn_digest(turn: list) -> str:
+    """One line for a dropped turn: what the user asked, which tools
+    ran, and the gist of the reply. Deterministic, no model call."""
+    user = next((m for m in turn if m.get("role") == "user"), {})
+    text = user.get("content") or ""
+    if not isinstance(text, str):
+        text = ""
+    text = " ".join(text.split())[:140]
+    tools_used = []
+    for m in turn:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                name = (tc.get("function") or {}).get("name")
+                if name:
+                    tools_used.append(name)
+    reply = next((m for m in reversed(turn)
+                  if m.get("role") == "assistant" and m.get("content")),
+                 {})
+    gist = " ".join(str(reply.get("content") or "").split())[:100]
+    line = "- user: " + (text or "(no text)")
+    if tools_used:
+        line += " | tools: " + ", ".join(sorted(set(tools_used)))
+    if gist:
+        line += " | reply: " + gist
+    return line
+
+
+_FLUSH_NOTE = (
+    "[memory pressure] This conversation is near the context limit and "
+    "older turns will be dropped. If a durable fact about the owner or "
+    "this work has not been saved yet, call remember() with it now, then "
+    "continue.")
+
+
+def _with_flush_note(messages: list, context: int) -> list:
+    """X: at ~70% of the model's window, add one note asking for durable
+    facts to be saved before the trim drops old turns. The caller's list
+    is never mutated; the note is added to the outgoing copy only."""
+    if context <= 0:
+        return messages
+    if any("memory pressure" in str(m.get("content", ""))
+           for m in messages):
+        return messages
+    est = sum(_msg_tokens(m) for m in messages)
+    if est <= 0.7 * context or not messages:
+        return messages
+    # ahead of the current turn, so the owner's message stays last
+    return messages[:-1] + [{"role": "user", "content": _FLUSH_NOTE},
+                            messages[-1]]
+
+
+class AllProvidersDown(Exception):
+    def __init__(self, retry_after: float, provider: str = "",
+                 model: str = ""):
+        self.retry_after = retry_after
+        self.provider = provider
+        self.model = model
+        super().__init__(f"all providers unavailable, retry in {retry_after:.0f}s")
+
+
+class BudgetPaused(AllProvidersDown):
+    """The daily usage cap is hit and this work is not the owner's."""
+    def __init__(self):
+        super().__init__(3600.0)
+        self.args = ("daily budget reached, background work is paused",)
+
+    def __str__(self):
+        return self.args[0]
+
+
+_OPEN = 1e9      # "no pace limit" for a server on this machine or LAN
+
+
+def _is_local(url: str) -> bool:
+    import ipaddress
+    from urllib.parse import urlparse
+    host = (urlparse(url or "").hostname or "").lower()
+    if host in ("localhost", "::1") or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+class LLM:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.usage_store = None       # set by the agent: enables accounting
+        self._down_until: dict[str, float] = {}
+        self.last_served: str | None = None
+        self.last_account: str | None = None
+        self.last_usage: dict = {}      # tokens of the latest reply (app)
+        self.last_reasoning: str = ""
+        self.last_reasoning_ms: int = 0
+        # per-chat reasoning level ("" = provider default); sent only to a
+        # provider that lists it in reasoning_levels
+        self.reasoning_level: str = ""
+        # chat fast mode: front calls prefer light providers and send no
+        # reasoning level
+        self.fast: bool = False
+        self.totals = {"requests": 0, "prompt": 0, "completion": 0,
+                       "total": 0, "by_provider": {}, "since": time.time()}
+        # free tiers 429 hard under parallel calls (front + worker + heartbeat)
+        n = cfg.llm_max_concurrent
+        self._sem = asyncio.Semaphore(n if n and n > 0 else 1_000_000)
+        self._down_reason: dict[str, str] = {}
+        self.on_event = None
+        # V: token bucket per provider (capacity rpm, refill rpm/60 per
+        # second); name -> (tokens, last refill ts)
+        self._bucket: dict[str, tuple] = {}
+        # rolling usage windows for free-tier budgets (tokens/min, req/day,
+        # tokens/day): (timestamp, total_tokens) entries
+        self._win_min: dict[str, list] = {}
+        self._win_day: dict[str, list] = {}
+        self._inflight: dict[str, asyncio.Semaphore] = {}
+        # consecutive-failure counter per provider+model for escalating
+        # cooldowns: name -> (failures, last failure ts)
+        self._fails: dict[str, tuple] = {}
+        self._learn: dict[str, dict] = {}     # learned pace per provider
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0))
+        # app-pinned provider: the chain shrinks to this one until cleared
+        self._pin: str | None = None
+        self.pin_fell_back = False
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def pinned(self) -> str | None:
+        return self._pin
+
+    def pin_provider(self, name: str | None) -> Provider | None:
+        """Pin the chain to one provider (None clears the pin: failover
+        order again). Returns the pinned provider; raises KeyError for a
+        name that is not in the config."""
+        if name is None:
+            self._pin = None
+            return None
+        match = next((p for p in self.cfg.providers if p.name == name), None)
+        if match is None:
+            raise KeyError(name)
+        self._pin = name
+        return match
+
+    @staticmethod
+    def price_hint(p: Provider) -> str:
+        """free | paid: the config's `free` flag, else a guess (keyless,
+        a :free model or a free-tier rate limit set)."""
+        if p.free is not None:
+            return "free" if p.free else "paid"
+        if p.keyless or p.model.endswith(":free") \
+                or p.rpm or p.rpd or p.tpd:
+            return "free"
+        return "paid"
+
+    def models_list(self) -> list[dict]:
+        """Every configured model with its provider, state, context,
+        price hint and reasoning levels, for the app's picker."""
+        from urllib.parse import urlparse
+        states = {s["name"]: s for s in self.provider_states()}
+        out = []
+        for p in self.cfg.providers:
+            st = states[p.name]
+            out.append({
+                "name": p.name, "model": p.model,
+                "label": _label_for(p.name, p.api_key_env),
+                "provider": urlparse(p.base_url).hostname or p.base_url,
+                "account": p.account or None,
+                "state": st["state"], "light": p.light, "vision": p.vision,
+                "context": p.context or None,
+                "price": self.price_hint(p),
+                "reasoning_levels": list(p.reasoning_levels or []),
+                "pinned": st["pinned"], "served_last": st["served_last"],
+                "worker_ok": st["worker_ok"]})
+        return out
+
+    def provider_states(self) -> list[dict]:
+        """Structured per-provider status for the app API."""
+        now = time.time()
+        out = []
+        for p in self.cfg.providers:
+            if not p.enabled and not p.catalog:
+                state = "disabled"
+            elif self._down_until.get(p.name, 0) > now:
+                state = "cooldown"
+            elif not p.api_key() and not p.keyless:
+                state = "no_key"
+            else:
+                state = "ready"
+            out.append({"name": p.name, "model": p.model, "state": state,
+                        "light": p.light, "catalog": p.catalog,
+                        # selectable for sub-agents / auxiliary jobs: has a
+                        # key (or needs none), even when off in the chain
+                        "worker_ok": bool(p.api_key() or p.keyless),
+                        "key_env": p.api_key_env,
+                        "pinned": p.name == self._pin,
+                        "served_last": p.name == self.last_served})
+        return out
+
+    def _available(self, light: bool = False) -> list[Provider]:
+        out = self._available_inner(light, True)
+        if not out and self._pin is not None:
+            # the pinned entry is cooling down or keyless: fall through to
+            # the enabled chain instead of failing every turn
+            out = self._available_inner(light, False)
+            self.pin_fell_back = bool(out)
+        else:
+            self.pin_fell_back = False
+        return out
+
+    def _available_inner(self, light: bool, honor_pin: bool) -> list[Provider]:
+        now = time.time()
+        out = []
+        pref = WORKER_PREF.get()
+        for p in self.cfg.providers:
+            # a sub-agent's own provider is reachable even when the main
+            # chat is pinned to another entry
+            if honor_pin and self._pin is not None \
+                    and p.name not in (self._pin, pref):
+                continue
+            # an entry the owner picked for sub-agents or an auxiliary job
+            # runs even when it is off in the failover chain (needs a key)
+            if not p.enabled and not (
+                    p.name == pref or (
+                        honor_pin and p.catalog and p.name == self._pin)):
+                continue
+            if not honor_pin and p.name == self._pin and p.catalog:
+                continue
+            if self._down_until.get(p.name, 0) > now:
+                continue
+            if not p.api_key() and not p.keyless:
+                continue
+            out.append(p)
+        if light and any(p.light for p in out):
+            # casual chat: try light-flagged providers first, keep the rest
+            # as fallback (idea: picoclaw's rule-based model routing).
+            # With no light provider enabled, every enabled provider is a
+            # candidate (stable order), so light calls never fail on that.
+            out.sort(key=lambda p: not p.light)
+        if pref:
+            out.sort(key=lambda p: p.name != pref)   # stable: rest keep order
+            if self._pin is not None and honor_pin:
+                out = [p for p in out if p.name == pref] + [
+                    p for p in out if p.name == self._pin and p.name != pref]
+        elif self.__dict__.get("_fb_items") and (
+                self._pin is None or not honor_pin):
+            # the owner's list: each item is an entry with its own model id;
+            # an entry may repeat with different models
+            by = {p.name: p for p in out}
+            seq = [dataclasses.replace(by[i["provider"]], model=i["model_id"])
+                   if i.get("model_id") else by[i["provider"]]
+                   for i in self._fb_items if i["provider"] in by]
+            seen = {i["provider"] for i in self._fb_items}
+            out = seq + [p for p in out if p.name not in seen]
+        return out
+
+    @staticmethod
+    def _model_of(p: Provider) -> str:
+        """The model id to call: a sub-agent's own id on its own entry,
+        else the entry's model."""
+        mid = WORKER_MODEL.get()
+        return mid if mid and p.name == WORKER_PREF.get() else p.model
+
+    def apply_model_config(self, mc: dict) -> None:
+        """Owner's model settings over the yaml: context overrides, the
+        fallback list (listed models are on, in that order; the rest are
+        off) and which models are auxiliary (light). Keys left out keep
+        the yaml value."""
+        base = self.__dict__.setdefault("_mc_base", {
+            "order": [p.name for p in self.cfg.providers],
+            "ctx": {p.name: p.context for p in self.cfg.providers},
+            "light": {p.name: p.light for p in self.cfg.providers},
+            "enabled": {p.name: p.enabled for p in self.cfg.providers}})
+        self._fb_items = mc.get("fallback_items") or []
+        self._aux = {k: v for k, v in (mc.get("aux") or {}).items()
+                     if isinstance(v, dict) and v.get("provider")}
+        by = {p.name: p for p in self.cfg.providers}
+        base.setdefault("model", {p.name: p.model for p in self.cfg.providers})
+        for n, p in by.items():
+            p.model = (mc.get("models") or {}).get(n) or base["model"].get(n, p.model)
+            v = (mc.get("context") or {}).get(n)
+            p.context = int(v) if v else base["ctx"].get(n, 0)
+            if "auxiliary" in mc and mc["auxiliary"] is not None:
+                p.light = n in mc["auxiliary"]
+            else:
+                p.light = base["light"].get(n, p.light)
+            if p.catalog:
+                p.enabled = n in (mc.get("fallback") or [])
+            elif mc.get("fallback") is not None:
+                p.enabled = n in mc["fallback"] or n == self._pin
+            else:
+                p.enabled = base["enabled"].get(n, True)
+        order = mc.get("fallback") or base["order"]
+        rank = {n: i for i, n in enumerate(order)}
+        self.cfg.providers.sort(key=lambda p: (
+            rank.get(p.name, 10_000), base["order"].index(p.name)
+            if p.name in base["order"] else 0))
+
+    def status_lines(self) -> list[str]:
+        now = time.time()
+        lines = []
+        if self.last_served:
+            lines.append(f"last reply served by: {self.last_served}")
+        for p in self.cfg.providers:
+            if not p.enabled:
+                lines.append(f"{p.name}: disabled in config")
+                continue
+            d = self._down_until.get(p.name, 0)
+            if d > now:
+                lines.append(f"{p.name}: cooldown {d - now:.0f}s")
+            elif not p.api_key():
+                lines.append(f"{p.name}: no key ({p.api_key_env})")
+            else:
+                lines.append(f"{p.name}: ready ({p.model})")
+        return lines
+
+    async def chat(self, messages: list, tools: list | None = None,
+                   max_tokens: int | None = None,
+                   needs_vision: bool = False,
+                   light: bool = False,
+                   background: bool = False,
+                   task: str | None = None,
+                   _on_delta=None) -> dict:
+        """task names an auxiliary job (title, compression, memory,
+        heartbeat, watch, steering): when the owner set a provider and
+        model id for it, that entry is tried first with that model id,
+        the rest of the chain follows."""
+        aux = (self.__dict__.get("_aux") or {}).get(task) if task else None
+        if aux and WORKER_PREF.get() is None:
+            t1, t2 = WORKER_PREF.set(aux["provider"]), WORKER_MODEL.set(
+                aux.get("model_id") or None)
+            try:
+                return await self._chat(messages, tools, max_tokens,
+                                        needs_vision, light, background, _on_delta)
+            finally:
+                WORKER_PREF.reset(t1); WORKER_MODEL.reset(t2)
+        return await self._chat(messages, tools, max_tokens, needs_vision,
+                                light, background, _on_delta)
+
+    async def _chat(self, messages: list, tools: list | None = None,
+                    max_tokens: int | None = None,
+                    needs_vision: bool = False,
+                    light: bool = False,
+                    background: bool = False,
+                    _on_delta=None) -> dict:
+        """Return the assistant message dict {content, tool_calls?}. Raises
+        AllProvidersDown when every provider is cooling off or failing.
+        A reasoning model can spend a small cap on thinking and return an
+        empty completion, so a capped call is raised to a floor that
+        covers reasoning. background=True is for quiet jobs (heartbeat,
+        auto-remember, summaries): one capped attempt per provider and
+        failures never touch the cooldown ladder, so a background job can
+        never wedge the front chat."""
+        if self.usage_store is not None:
+            from . import usage as _usage
+            _tid, _owner = _usage.CTX.get()
+            if _usage.paused_for(self.usage_store, _owner and not background):
+                raise BudgetPaused()
+        if max_tokens is not None and max_tokens < _REASONING_FLOOR:
+            max_tokens = _REASONING_FLOOR
+        cap0 = max_tokens          # each provider starts at this cap
+        for _round in (0, 1):
+            providers = self._available(light=light)
+            if needs_vision:
+                providers = [p for p in providers if p.vision]
+            providers = [p for p in providers if self._within_budget(p)]
+            if providers:
+                break
+            wait = min(
+                (max(self._down_until.get(p.name, 0) - time.time(), 5)
+                 for p in self.cfg.providers),
+                default=30,
+            )
+            reasons = {n: self._down_reason.get(n, "?")
+                       for n, t in self._down_until.items()
+                       if t > time.time()}
+            cb = getattr(self, "on_event", None)
+            if cb:
+                try:
+                    cb("all_providers_cooling", wait=round(wait),
+                       reasons=reasons)
+                except Exception:
+                    pass
+            if _round == 0 and wait <= 25:
+                # the shortest cooldown is short: wait it out, not fail
+                await asyncio.sleep(wait)
+                continue
+            soonest = min(
+                self.cfg.providers,
+                key=lambda p: self._down_until.get(p.name, 0),
+                default=None)
+            raise AllProvidersDown(
+                wait,
+                provider=soonest.name if soonest else "",
+                model=soonest.model if soonest else "")
+
+        # V token-bucket pacing: providers with a token ready go first;
+        # when every bucket is empty, wait for the soonest refill instead
+        # of reporting "unavailable". A full bucket (after ~60s idle)
+        # allows a burst of up to rpm calls.
+        def _gap(p):
+            return self._bucket_wait(p)
+        free = [p for p in providers if _gap(p) <= 0]
+        if not free:
+            soonest = min(providers, key=_gap)
+            await asyncio.sleep(max(_gap(soonest), 0))
+            free = [soonest]
+        providers = free + [p for p in providers if p not in free]
+
+        last_err: Exception | None = None
+        for p in providers:
+            boosted = False
+            max_tokens = cap0
+            for attempt in ((0,) if background else (0, 1)):
+                try:
+                    gate = (self._inflight.setdefault(
+                        p.name, asyncio.Semaphore(p.max_inflight))
+                        if p.max_inflight else contextlib.nullcontext())
+                    win = p.context or DEFAULT_CONTEXT
+                    send = _with_flush_note(messages, win)
+                    if win:
+                        send, dropped = _fit_messages(
+                            send, tools, max_tokens or p.max_tokens,
+                            win)
+                        if dropped:
+                            cb = getattr(self, "on_event", None)
+                            if cb:
+                                try:
+                                    cb("context_trim", provider=p.name,
+                                       dropped_turns=dropped)
+                                except Exception:
+                                    pass
+                    await self._pace(p)
+                    async with self._sem, gate:
+                        out = await self._call(p, send, tools, max_tokens,
+                                           on_delta=_on_delta)
+                    self._record_usage(p, out, send)
+                    self._empties_seen = 0
+                    self._fails.pop(p.name, None)   # success resets the ladder
+                    self._learn_ok(p)
+                    self.last_served = p.name
+                    self.last_account = p.account or p.api_key_env
+                    self.last_usage = _usage_of(out, p)
+                    self.last_reasoning = out.get("reasoning") or ""
+                    self.last_reasoning_ms = int(out.get("reasoning_ms") or 0)
+                    return out
+                except _RateLimited as rl:
+                    self._learn_429(p)
+                    if background:
+                        last_err = rl       # quiet job: never cools a
+                        break               # provider the front chat needs
+                    ra = getattr(rl, "retry_after", 0)
+                    if attempt == 0 and ra <= 5:
+                        # transient 429: one bounded same-model retry
+                        # (2-5s) before cooling down and advancing
+                        await asyncio.sleep(2 + random.random() * 3)
+                        continue
+                    wait = self._fail(p, "429", server_wait=ra)
+                    self._down_reason[p.name] = f"429 for {round(wait)}s"
+                    last_err = rl
+                    break
+                except _ContextTooLong:
+                    # caller retries with trimmed history
+                    raise
+                except _BillingError as e:
+                    if background:
+                        last_err = e
+                        break
+                    # quota/billing errors disable the provider for hours
+                    wait = self._fail(p, "billing")
+                    self._down_reason[p.name] = \
+                        f"quota/billing, disabled {round(wait / 3600)}h"
+                    last_err = e
+                    break
+                except _AuthError as e:
+                    if background:
+                        last_err = e
+                        break
+                    # a rejected key never recovers on its own
+                    wait = self._fail(p, "billing")
+                    self._down_reason[p.name] = "bad API key, disabled"
+                    last_err = e
+                    break
+                except (httpx.HTTPError, _ServerError,
+                        asyncio.TimeoutError) as e:
+                    if background:
+                        last_err = e
+                        break
+                    self._down_reason[p.name] = _req_note(messages, e)
+                    if attempt == 0:
+                        # transient blip: one bounded same-model retry
+                        # (2-5s) before burning a cooldown
+                        await asyncio.sleep(2 + random.random() * 3)
+                        continue
+                    wait = self._fail(p, "5xx")
+                    self._down_reason[p.name] = \
+                        f"error {type(e).__name__}"
+                    last_err = e
+                except _EmptyCompletion as e:
+                    # an empty completion from a capped call is the model
+                    # spending the cap on reasoning, not a sick provider:
+                    # it never escalates the ladder or dents health
+                    if not boosted:
+                        boosted = True
+                        max_tokens = min((max_tokens or p.max_tokens) * 2,
+                                         8192)
+                        continue        # one retry with room to answer
+                    last_err = e
+                    # two empties in a row (idea: hermes agent/
+                    # empty_response_guard.py, MIT): the next model will
+                    # most likely do the same, so stop walking the chain
+                    # and hand back an honest empty result
+                    self._empties_seen = getattr(self, "_empties_seen", 0) + 1
+                    if self._empties_seen >= 2:
+                        self._empties_seen = 0
+                        return {"content": "", "tool_calls": [],
+                                "truncated": False, "usage": {},
+                                "empty": True}
+                    break
+                except _BadResponse as e:
+                    if background:
+                        last_err = e
+                        break
+                    self._fail(p, "5xx")
+                    self._down_reason[p.name] = _req_note(messages, e)
+                    last_err = e
+
+        soonest = min(self.cfg.providers,
+                      key=lambda p: self._down_until.get(p.name, 0),
+                      default=None)
+        wait = max((self._down_until.get(soonest.name, 0) - time.time()),
+                   5) if soonest else 30
+        if last_err:
+            raise AllProvidersDown(
+                wait, provider=soonest.name if soonest else "",
+                model=soonest.model if soonest else "") from last_err
+        raise AllProvidersDown(
+            wait, provider=soonest.name if soonest else "",
+            model=soonest.model if soonest else "")
+
+    async def chat_stream(self, messages: list, tools: list | None = None,
+                          max_tokens: int | None = None,
+                          needs_vision: bool = False,
+                          light: bool = False,
+                          on_delta=None) -> dict:
+        """chat() with provider streaming: on_delta(text) fires per content
+        chunk as it arrives. Same failover, cooldowns and return shape as
+        chat(); only the wire mode differs."""
+        return await self.chat(messages, tools=tools, max_tokens=max_tokens,
+                               needs_vision=needs_vision, light=light,
+                               _on_delta=on_delta)
+
+    def _fail(self, p: Provider, kind: str, server_wait: float = 0) -> float:
+        """Record a failure and set the cooldown, escalating per consecutive
+        failure: 1m, 5m, 15m, capped at 1h (OpenClaw model-failover /
+        PicoClaw cooldown.go). A server Retry-After wins over the ladder.
+        Billing/quota errors disable the provider for hours. The ladder
+        resets after 24h clean or on any success (cleared by the caller).
+        Cooldowns are per provider+model: each config entry is one pair."""
+        key = p.name
+        now = time.time()
+        n, last = self._fails.get(key, (0, 0))
+        if now - last > 86400:
+            n = 0                       # 24h clean: forget the streak
+        n += 1
+        self._fails[key] = (n, now)
+        if kind == "billing":
+            wait = 4 * 3600.0
+        elif server_wait > 0:
+            wait = server_wait          # the server said when to come back
+        else:
+            base = p.cooldown_429 if kind == "429" else p.cooldown_5xx
+            ladder = (60, 300, 900, 3600)
+            wait = float(max(base, ladder[min(n - 1, 3)]))
+        self._down_until[key] = now + wait
+        return wait
+
+    # ---- learned pace: no assumed rate limits ----
+    # A provider's pace is its configured rpm (the owner's number), else a
+    # conservative start (cfg.pace_start_rpm). A 429 cuts it (pace_down,
+    # never below pace_floor_rpm); a streak of successes eases it up
+    # (pace_up) toward the configured rpm, or without a ceiling until the
+    # next 429. The learned value lives in memory and relearns after a
+    # restart.
+
+    def _pcfg(self, name: str, default):
+        return getattr(self.cfg, name, default)
+
+    def _rate_of(self, p: Provider) -> float:
+        st = self._learn.get(p.name)
+        if st is not None:
+            return st["rate"]
+        if p.rpm > 0:
+            return float(p.rpm)
+        if _is_local(p.base_url):
+            return _OPEN                     # your own machine: no vendor limit
+        return float(self._pcfg("pace_start_rpm", 20))
+
+    def pace_of(self, p: Provider) -> float:
+        """Current calls per minute for a provider (for status and the
+        worker auto-scale)."""
+        return self._rate_of(p)
+
+    def _learn_429(self, p: Provider) -> None:
+        cur = self._rate_of(p)
+        if cur >= _OPEN:                      # a local server that said 429
+            cur = float(self._pcfg("pace_start_rpm", 20))
+        floor = float(self._pcfg("pace_floor_rpm", 2))
+        st = self._learn.setdefault(p.name, {"rate": cur, "ok": 0})
+        st["ok"] = 0
+        now = time.time()
+        # one cut per window: a burst of 429s from calls already in
+        # flight is one signal, not several
+        if now - st.get("down_ts", 0.0) < float(
+                self._pcfg("pace_down_gap_s", 30)):
+            return
+        st["down_ts"] = now
+        st["rate"] = max(floor, cur * float(self._pcfg("pace_down", 0.5)))
+        # the bucket keeps at most one token: the next call is allowed,
+        # the ones after it come at the lower pace
+        tokens, _ts = self._bucket.get(p.name, (1.0, time.time()))
+        self._bucket[p.name] = (min(tokens, 1.0), time.time())
+
+    def _learn_ok(self, p: Provider) -> None:
+        st = self._learn.get(p.name)
+        if st is None:
+            st = self._learn.setdefault(
+                p.name, {"rate": self._rate_of(p), "ok": 0})
+        st["ok"] += 1
+        if st["ok"] < int(self._pcfg("pace_ok_streak", 10)):
+            return
+        st["ok"] = 0
+        up = max(st["rate"] * float(self._pcfg("pace_up", 1.25)),
+                 st["rate"] + 1)
+        if p.rpm > 0:
+            up = min(up, float(p.rpm))        # the owner's number is the ceiling
+        st["rate"] = up
+
+    def _bucket_wait(self, p: Provider) -> float:
+        """Seconds until this provider's token bucket holds one token,
+        without consuming. Capacity = the current pace, refill pace/60
+        per second."""
+        r = self._rate_of(p)
+        now = time.time()
+        tokens, ts = self._bucket.get(p.name, (r, now))
+        tokens = min(r, tokens + (now - ts) * (r / 60.0))
+        return 0.0 if tokens >= 1.0 else (1.0 - tokens) * 60.0 / r
+
+    async def _pace(self, p: Provider) -> None:
+        """Wait for and consume one bucket token before a request."""
+        while True:
+            r = self._rate_of(p)
+            now = time.time()
+            tokens, ts = self._bucket.get(p.name, (r, now))
+            tokens = min(r, tokens + (now - ts) * (r / 60.0))
+            if tokens >= 1.0:
+                self._bucket[p.name] = (tokens - 1.0, now)
+                return
+            self._bucket[p.name] = (tokens, now)
+            await asyncio.sleep((1.0 - tokens) * 60.0 / r)
+
+    def _within_budget(self, p: Provider) -> bool:
+        """Free tiers have daily and per-minute budgets: a provider that has
+        spent one is skipped until the window slides past."""
+        now = time.time()
+        mn = self._win_min.setdefault(p.name, [])
+        dy = self._win_day.setdefault(p.name, [])
+        mn[:] = [(t, tok) for t, tok in mn if now - t < 60]
+        dy[:] = [(t, tok) for t, tok in dy if now - t < 86400]
+        if p.rpd and len(dy) >= p.rpd:
+            return False
+        if p.tpm and sum(tok for _, tok in mn) >= p.tpm:
+            return False
+        if p.tpd and sum(tok for _, tok in dy) >= p.tpd:
+            return False
+        return True
+
+    def _apply_reasoning(self, p: Provider, body: dict) -> None:
+        lvl = self.reasoning_level
+        if FRONT_REASONING.get() is None:
+            wl = WORKER_LEVEL.get()      # a sub-agent's own setting
+            if wl and wl in (p.reasoning_levels or []):
+                body["reasoning_effort"] = wl
+            return                      # else the provider default
+        if "openrouter" in (p.base_url or "").lower():
+            # OpenRouter returns thinking only when asked, in its own shape
+            body["include_reasoning"] = True
+        if self.fast:
+            return
+        if lvl and lvl in (p.reasoning_levels or []):
+            body["reasoning_effort"] = lvl
+            if "openrouter" in (p.base_url or "").lower():
+                body["reasoning"] = {"effort": lvl}
+
+    def _record_usage(self, p: Provider, out: dict, sent=None) -> None:
+        u = out.get("usage") or {}
+        tok = int(u.get("total_tokens") or 0)
+        pr = int(u.get("prompt_tokens") or 0)
+        co = int(u.get("completion_tokens") or 0)
+        t = self.totals
+        t["requests"] += 1
+        t["prompt"] += pr
+        t["completion"] += co
+        t["total"] += tok or (pr + co)
+        bp = t["by_provider"].setdefault(
+            p.name, {"requests": 0, "prompt": 0, "completion": 0,
+                     "total": 0})
+        bp["requests"] += 1
+        bp["prompt"] += pr
+        bp["completion"] += co
+        bp["total"] += tok or (pr + co)
+        now = time.time()
+        self._win_min.setdefault(p.name, []).append((now, tok))
+        self._win_day.setdefault(p.name, []).append((now, tok))
+        if self.usage_store is None:
+            return
+        try:
+            from . import usage as _usage
+            u = out.get("usage") or {}
+            pt = int(u.get("prompt_tokens") or 0)
+            ct = int(u.get("completion_tokens") or 0)
+            est = False
+            if not (pt or ct):
+                if tok:
+                    ct = tok
+                else:               # provider reported nothing: estimate
+                    est = True
+                    pt = sum(_msg_tokens(m) for m in (sent or []))
+                    ct = _usage.estimate_tokens(
+                        (out.get("content") or "")
+                        + json.dumps(out.get("tool_calls") or []))
+            tid, owner = _usage.CTX.get()
+            _usage.record(self.usage_store, p, pt, ct, tid, owner, est)
+            cb = getattr(self, "on_usage_notice", None)
+            if cb:
+                for kind in _usage.pending_notices(self.usage_store):
+                    cb(kind)
+        except Exception:
+            pass                # accounting never breaks a reply
+
+    egress_redacted = 0          # strings scrubbed on their way to a model
+
+    def _egress(self, messages: list) -> list:
+        """Nothing secret goes to a provider: scrub the payload last."""
+        from .redact import scrub_messages
+        out, n = scrub_messages(messages)
+        if n:
+            self.egress_redacted += n
+        return out
+
+    async def _call(self, p: Provider, messages: list, tools: list | None,
+                    max_tokens: int | None, on_delta=None) -> dict:
+        if on_delta is not None:
+            return await self._call_stream(p, messages, tools, max_tokens,
+                                           on_delta)
+        messages = self._egress(messages)
+        body = {
+            "model": self._model_of(p),
+            "messages": messages,
+            "max_tokens": max_tokens or p.max_tokens,
+            "temperature": 0.4,
+        }
+        self._apply_reasoning(p, body)
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        r = await self._client.post(
+            p.base_url.rstrip("/") + "/chat/completions",
+            headers=({"Authorization": f"Bearer {p.api_key()}"}
+                      if not p.keyless else {})
+                      | {"Content-Type": "application/json"},
+            json=body,
+            timeout=p.timeout,
+        )
+        if r.status_code == 429:
+            raise _RateLimited(p.name, retry_after=_retry_after_secs(r))
+        if r.status_code == 402:
+            raise _BillingError(f"{p.name} 402 payment/credits")
+        if r.status_code in (401, 403):
+            txt = r.text.lower()
+            if "insufficient" in txt or "billing" in txt or "quota" in txt:
+                raise _BillingError(
+                    f"{p.name} {r.status_code} quota/billing")
+            raise _AuthError(f"{p.name} {r.status_code}: bad API key")
+        if r.status_code in (500, 502, 503, 504):
+            raise _ServerError(f"{p.name} {r.status_code}")
+        if r.status_code == 400:
+            txt = r.text.lower()
+            if "context" in txt or "too long" in txt or "maximum" in txt:
+                raise _ContextTooLong(p.name)
+            raise _BadResponse(f"{p.name} 400: {r.text[:200]}")
+        if r.status_code != 200:
+            raise _BadResponse(f"{p.name} {r.status_code}: {r.text[:200]}")
+
+        try:
+            data = r.json()
+        except ValueError as e:      # a 200 with an HTML or empty body
+            raise _BadResponse(f"{p.name} malformed: non-JSON body") from e
+        try:
+            msg = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise _BadResponse(f"{p.name} malformed: {json.dumps(data)[:200]}") from e
+        content = msg.get("content") or ""
+        calls = msg.get("tool_calls") or []
+        if not calls and _LEAK_MARK.search(content):
+            content, calls = recover_leaked_calls(content)
+        if is_void_text(content) and not calls:
+            # a reasoning model can spend a small cap on thinking and
+            # answer 200 with nothing; the caller must not treat that as
+            # a provider failure
+            raise _EmptyCompletion(f"{p.name} returned an empty "
+                                   "completion")
+        cut = (data["choices"][0].get("finish_reason") == "length"
+               and not calls)
+        res = {"content": content, "tool_calls": calls,
+               "truncated": cut, "usage": data.get("usage") or {}}
+        rs = _reasoning_of(msg)
+        if rs:
+            res["reasoning"] = rs
+        return res
+
+    async def _call_stream(self, p: Provider, messages: list,
+                           tools: list | None, max_tokens: int | None,
+                           on_delta) -> dict:
+        """SSE chat completions: the same request with stream=true, content
+        chunks passed to on_delta as they land, the final message assembled
+        and returned exactly as _call does."""
+        messages = self._egress(messages)
+        body = {
+            "model": self._model_of(p),
+            "messages": messages,
+            "max_tokens": max_tokens or p.max_tokens,
+            "temperature": 0.4,
+            "stream": True,
+        }
+        self._apply_reasoning(p, body)
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        parts: list[str] = []
+        thoughts: list[str] = []
+        t_think: list[float] = []       # first thinking chunk, first answer
+        calls: dict[int, dict] = {}
+        usage: dict = {}
+        finish = ""
+        n_chunks, dkeys, shapes = 0, {}, []
+        async with self._client.stream(
+                "POST", p.base_url.rstrip("/") + "/chat/completions",
+                headers=({"Authorization": f"Bearer {p.api_key()}"}
+                          if not p.keyless else {})
+                | {"Content-Type": "application/json"},
+                json=body,
+                timeout=p.timeout) as r:
+            if r.status_code != 200:
+                text = (await r.aread()).decode("utf-8", "replace")
+                if r.status_code == 429:
+                    raise _RateLimited(p.name,
+                                       retry_after=_retry_after_secs(r))
+                if r.status_code == 402:
+                    raise _BillingError(f"{p.name} 402 payment/credits")
+                if r.status_code in (401, 403):
+                    txt = text.lower()
+                    if "insufficient" in txt or "billing" in txt \
+                            or "quota" in txt:
+                        raise _BillingError(
+                            f"{p.name} {r.status_code} quota/billing")
+                    raise _AuthError(f"{p.name} {r.status_code}: bad API key")
+                if r.status_code in (500, 502, 503, 504):
+                    raise _ServerError(f"{p.name} {r.status_code}")
+                if r.status_code == 400:
+                    txt = text.lower()
+                    if "context" in txt or "too long" in txt \
+                            or "maximum" in txt:
+                        raise _ContextTooLong(p.name)
+                    raise _BadResponse(f"{p.name} 400: {text[:200]}")
+                raise _BadResponse(f"{p.name} {r.status_code}: {text[:200]}")
+
+            if "text/event-stream" not in r.headers.get(
+                    "content-type", ""):
+                # a provider that ignores stream=true answers one plain
+                # JSON completion: treat its content as a single chunk
+                try:
+                    data = json.loads(await r.aread())
+                    choice = (data.get("choices") or [{}])[0]
+                    msg = choice.get("message") or {}
+                except (ValueError, TypeError) as e:
+                    raise _BadResponse(
+                        f"{p.name} malformed: non-SSE body") from e
+                piece = msg.get("content") or ""
+                calls = msg.get("tool_calls") or []
+                if piece:
+                    try:
+                        on_delta(piece)
+                    except Exception:
+                        pass      # a UI callback never kills a reply
+                if not calls and _LEAK_MARK.search(piece):
+                    piece, calls = recover_leaked_calls(piece)
+                if not piece.strip() and not calls:
+                    raise _EmptyCompletion(
+                        f"{p.name} returned an empty completion")
+                cut = (choice.get("finish_reason") == "length"
+                       and not calls)
+                res = {"content": piece, "tool_calls": calls,
+                       "truncated": cut, "usage": data.get("usage") or {}}
+                rs = _reasoning_of(msg)
+                if rs:
+                    res["reasoning"] = rs
+                cb = getattr(self, "trace_cb", None)
+                if cb:
+                    try:
+                        cb("llm_stream_keys", provider=p.name, chunks=0,
+                           message_keys=sorted(
+                               k for k in msg if k.startswith("reasoning")),
+                           include_reasoning=bool(
+                               body.get("include_reasoning")),
+                           thinking_chars=len(rs))
+                    except Exception:
+                        pass
+                return res
+
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data)
+                except ValueError:
+                    continue
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                choice = (ev.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                n_chunks += 1
+                if len(shapes) < 4:
+                    sh = _reasoning_shape(delta)
+                    if sh:
+                        shapes.append(sh)
+                for k in delta:
+                    if k in ("reasoning", "reasoning_content",
+                             "reasoning_details", "content", "tool_calls"):
+                        dkeys[k] = dkeys.get(k, 0) + 1
+                think = _reasoning_of(delta)
+                if think:
+                    if not t_think:
+                        t_think.append(time.monotonic())
+                    thoughts.append(think)
+                    cb = FRONT_REASONING.get()
+                    if cb:
+                        try:
+                            cb(think)
+                        except Exception:
+                            pass      # a UI callback never kills a reply
+                piece = delta.get("content")
+                if piece:
+                    if len(t_think) == 1:
+                        t_think.append(time.monotonic())
+                    parts.append(piece)
+                    try:
+                        on_delta(piece)
+                    except Exception:
+                        pass          # a UI callback never kills a reply
+                for tc in delta.get("tool_calls") or []:
+                    i = int(tc.get("index") or 0)
+                    slot = calls.setdefault(
+                        i, {"id": "", "type": "function",
+                            "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
+
+        cb = getattr(self, "trace_cb", None)
+        if cb:
+            try:        # keys and counts only, never content
+                cb("llm_stream_keys", provider=p.name, chunks=n_chunks,
+                   delta_keys=dkeys, shapes=shapes,
+                   include_reasoning=bool(body.get("include_reasoning")),
+                   effort=(body.get("reasoning") or {}).get("effort")
+                   or body.get("reasoning_effort"),
+                   front=FRONT_REASONING.get() is not None,
+                   thinking_chars=sum(len(x) for x in thoughts))
+            except Exception:
+                pass
+        content = "".join(parts)
+        tool_calls = [calls[i] for i in sorted(calls)]
+        if not tool_calls and _LEAK_MARK.search(content):
+            content, tool_calls = recover_leaked_calls(content)
+        if not content.strip() and not tool_calls:
+            raise _EmptyCompletion(f"{p.name} returned an empty "
+                                   "completion")
+        cut = finish == "length" and not tool_calls
+        res = {"content": content, "tool_calls": tool_calls,
+               "truncated": cut, "usage": usage}
+        if thoughts:
+            res["reasoning"] = "".join(thoughts)[:REASONING_MAX]
+            if t_think:
+                res["reasoning_ms"] = int(1000 * (
+                    (t_think[1] if len(t_think) > 1 else time.monotonic())
+                    - t_think[0]))
+        return res
+
+
+REASONING_MAX = 8000
+
+
+def _text_of(x) -> str:
+    """Readable text out of a str, or a list/dict of text parts."""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, dict):
+        return _text_of(x.get("text") or x.get("summary")
+                        or x.get("content") or "")
+    if isinstance(x, list):
+        return "".join(_text_of(i) for i in x)
+    return ""
+
+
+def _reasoning_shape(obj) -> list:
+    """Types, key names and lengths of an object's reasoning fields, never
+    the content: for the debug trace."""
+    out = []
+    if not isinstance(obj, dict):
+        return out
+    for k in ("reasoning_content", "reasoning"):
+        if k in obj:
+            v = obj[k]
+            out.append([k, type(v).__name__,
+                        len(v) if isinstance(v, (str, list)) else 0])
+    for d in obj.get("reasoning_details") or []:
+        if isinstance(d, dict):
+            out.append(["detail", d.get("type"),
+                        {k: (len(v) if isinstance(v, (str, list)) else
+                             type(v).__name__) for k, v in d.items()
+                         if k != "type"}])
+        else:
+            out.append(["detail", type(d).__name__])
+    return out
+
+
+def _reasoning_of(obj) -> str:
+    """Thinking text a provider returns next to the answer, if any."""
+    if not isinstance(obj, dict):
+        return ""
+    t = _text_of(obj.get("reasoning_content")) or _text_of(
+        obj.get("reasoning"))
+    if not t.strip():
+        # OpenRouter's structured form: a list of typed blocks. Plain text
+        # and summary blocks are readable; encrypted ones are skipped.
+        parts = []
+        for d in obj.get("reasoning_details") or []:
+            if isinstance(d, dict) and d.get("type") != "reasoning.encrypted":
+                x = _text_of(d)
+                if x:
+                    parts.append(x)
+        t = "".join(parts)
+    return t[:REASONING_MAX] if t else ""
+
+
+def _usage_of(out: dict, p) -> dict:
+    u = out.get("usage") or {}
+    used = int(u.get("total_tokens") or 0) or (
+        int(u.get("prompt_tokens") or 0)
+        + int(u.get("completion_tokens") or 0))
+    if not used:
+        return {}
+    d = {"used": used, "prompt": int(u.get("prompt_tokens") or 0),
+         "completion": int(u.get("completion_tokens") or 0),
+         "provider": p.name}
+    if getattr(p, "context", 0):
+        d["limit"] = int(p.context)
+    return d
+
+
+_LEAK_MARK = re.compile(r"<\s*(?:tool_call|[^<>]*invoke\s+name=)", re.I)
+_TC_BLOCK = re.compile(r"<tool_call>(.*?)</tool_call>", re.S | re.I)
+_INVOKE = re.compile(
+    r"<[^<>]*invoke\s+name=[\"']([^\"']+)[\"'][^<>]*>(.*?)"
+    r"</[^<>]*invoke\s*>", re.S | re.I)
+_PARAM = re.compile(
+    r"<[^<>]*parameter\s+name=[\"']([^\"']+)[\"'][^<>]*>(.*?)"
+    r"</[^<>]*parameter\s*>", re.S | re.I)
+# stray wrapper tags left around invokes (DSML function_calls blocks)
+_WRAP = re.compile(r"</?[^<>]*(?:function_calls|tool_calls)[^<>]*>", re.I)
+
+
+def _mk_call(i: int, name: str, args) -> dict:
+    return {"id": f"leak_{i}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def recover_leaked_calls(content: str) -> tuple[str, list]:
+    """AJ: weak models print tool calls as markup in reply text. Parse
+    them back into real calls; markup that cannot be parsed is stripped
+    (surrounding text kept), so a leaked block never reaches the owner.
+    Runs only when a marker is present."""
+    calls: list = []
+
+    def tc(m):
+        try:
+            d = json.loads(m.group(1).strip())
+            name = d.get("name") or (d.get("function") or {}).get("name")
+            args = d.get("arguments", d.get("parameters", {}))
+            if isinstance(args, str):
+                args = json.loads(args or "{}")
+            if name and isinstance(args, dict):
+                calls.append(_mk_call(len(calls), str(name), args))
+        except (ValueError, AttributeError, TypeError):
+            pass
+        return ""
+
+    def inv(m):
+        args = {k: v.strip() for k, v in _PARAM.findall(m.group(2))}
+        calls.append(_mk_call(len(calls), m.group(1), args))
+        return ""
+
+    out = _TC_BLOCK.sub(tc, content)
+    out = _INVOKE.sub(inv, out)
+    out = _WRAP.sub("", out)
+    # an opened but never closed tool_call is cut, never delivered
+    out = re.sub(r"<tool_call>.*$", "", out, flags=re.S | re.I)
+    return out.strip(), calls
+
+
+def _retry_after_secs(r) -> float:
+    """Parse Retry-After (seconds or HTTP-date) and quota-reset headers
+    (x-ratelimit-reset-requests / x-ratelimit-reset, epoch or seconds)."""
+    ra = r.headers.get("retry-after")
+    if ra:
+        try:
+            return max(0.0, float(ra))
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+                return max(0.0, parsedate_to_datetime(ra).timestamp()
+                           - time.time())
+            except Exception:
+                pass
+    for k in ("x-ratelimit-reset-requests", "x-ratelimit-reset"):
+        v = r.headers.get(k)
+        if v:
+            try:
+                f = float(v)
+                return max(0.0, f - time.time()) if f > 1e9 else max(0.0, f)
+            except ValueError:
+                pass
+    return 0.0
+
+
+class _BillingError(Exception):
+    pass
+
+
+class _AuthError(Exception):
+    """A rejected key (401/403, not quota): dead for hours, never raw
+    text to the owner."""
+
+
+class _RateLimited(Exception):
+    def __init__(self, name, retry_after: float = 0):
+        self.retry_after = retry_after
+        super().__init__(name)
+
+
+class _ServerError(Exception):
+    pass
+
+
+def _req_note(messages: list, e: Exception) -> str:
+    """Failure detail for logs: the error plus the request's shape, so a
+    malformed request is visible instead of a bare 'bad response'."""
+    roles = {}
+    size = 0
+    for m in messages:
+        roles[m.get("role", "?")] = roles.get(m.get("role", "?"), 0) + 1
+        c = m.get("content")
+        size += len(c) if isinstance(c, str) else 0
+    role_txt = ",".join(f"{k}x{v}" for k, v in sorted(roles.items()))
+    return (f"{type(e).__name__}: {str(e)[:100]} | "
+            f"req {len(messages)} msgs ({role_txt}), ~{size}B")
+
+
+_VOID = re.compile(
+    r"^[\s`\"']*(?:json)?[\s`\"']*(?:\{\s*\}|\[\s*\]|null|undefined|[\(\[]\s*empty\s*[\)\]]|[\(\[]\s*no\s+(?:reply|response|output)\s*[\)\]])?"
+    r"[\s`\"'.]*$", re.I)
+
+
+def is_void_text(text) -> bool:
+    """True for output that says nothing: empty, whitespace, or only an
+    empty JSON value ({}, [], null) such as a model echoes after a tool
+    returned nothing. Never shown to the owner as a reply."""
+    return not isinstance(text, str) or bool(_VOID.match(text.strip()))
+
+
+# a capped light call is raised to a floor that covers reasoning tokens,
+# otherwise a reasoning model returns an empty completion
+_REASONING_FLOOR = 1024
+
+# set only around the front chat's own streamed calls: the reasoning
+# callback (batched, redacted by the agent) and the permission to apply the
+# chat's reasoning level. Workers, delegates, heartbeat and dream never see
+# either, whatever the task they were spawned from had set.
+WORKER_PREF: contextvars.ContextVar = contextvars.ContextVar(
+    "worker_pref", default=None)       # sub-agent model preference (name)
+WORKER_MODEL: contextvars.ContextVar = contextvars.ContextVar(
+    "worker_model", default=None)      # sub-agent model id on that entry
+WORKER_LEVEL: contextvars.ContextVar = contextvars.ContextVar(
+    "worker_level", default=None)      # sub-agent reasoning effort
+FRONT_REASONING: contextvars.ContextVar = contextvars.ContextVar(
+    "solus_front_reasoning", default=None)
+
+
+class _EmptyCompletion(Exception):
+    """200 with an empty completion: the cap was spent on reasoning."""
+
+
+class _BadResponse(Exception):
+    pass
+
+
+class _ContextTooLong(Exception):
+    pass

@@ -1,0 +1,655 @@
+"""Cron management: creator-based approval gating, store pause/resume/
+delete, /v1/cron API, creation limits, fire cap, reduced tool sets."""
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+from solus.agent import Solus
+from solus.appapi import AppAPI
+from solus.cron import cron_next
+from solus.store import Store
+from solus.tools import ToolContext, run_tool, worker_catalog
+
+
+def run(c):
+    return asyncio.run(c)
+
+
+def bare_agent(store, granted=True):
+    a = object.__new__(Solus)
+    a.store = store
+    a.cfg = SimpleNamespace(timezone="UTC", quiet_start=23, quiet_end=7,
+                            worker_timeout=600)
+    a._current_msg_id = 0
+    a.asked = []
+
+    async def ask(cmd, action_key=""):
+        a.asked.append((None, cmd))
+        return granted
+    a._ask_request = ask
+    return a
+
+
+def ctx_for(store, tmp_path, task_id=None):
+    ctx = ToolContext(SimpleNamespace(data_dir=str(tmp_path),
+                                      timezone="UTC"), store)
+    if task_id is not None:
+        ctx.task_id = task_id
+    return ctx
+
+
+# ---- store semantics ----
+
+def test_pause_excludes_job_from_due_and_resume_recomputes(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(3600, time.time() - 50, "stale job")
+    assert [r["id"] for r in st.schedules_due(time.time())] == [sid]
+    assert st.schedule_set_active(sid, False)
+    assert st.schedules_due(time.time()) == []
+    assert st.schedule_set_active(sid, True)
+    row = st.schedule_get(sid)
+    assert row["active"] and row["next_due"] > time.time() + 3500
+
+
+def test_resuming_an_active_job_never_moves_next_due(tmp_path):
+    st = Store(str(tmp_path))
+    due = time.time() + 3600
+    sid = st.schedule_add(3600, due, "active job")
+    assert st.schedule_set_active(sid, True)          # already active
+    assert st.schedule_get(sid)["next_due"] == due
+
+
+def test_cron_resume_recomputes_from_expression(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(None, time.time() - 50, "daily job",
+                          cron="0 9 * * *")
+    st.schedule_set_active(sid, False)
+    st.schedule_set_active(sid, True, tz="UTC")
+    assert st.schedule_get(sid)["next_due"] == cron_next("0 9 * * *",
+                                                         tz="UTC")
+
+
+def test_delete_removes_and_state_survives_reopen(tmp_path):
+    st = Store(str(tmp_path))
+    a = st.schedule_add(60, time.time() + 60, "keep")
+    b = st.schedule_add(60, time.time() + 60, "drop")
+    st.schedule_set_active(a, False)
+    st2 = Store(str(tmp_path))
+    rows = {r["id"]: r for r in st2.schedules_all()}
+    assert rows[a]["active"] == 0 and rows[b]["active"] == 1
+    assert rows[a]["creator"] == "owner" and rows[a]["full_tools"] == 0
+    assert st2.schedule_delete(b)
+    assert [r["id"] for r in st2.schedules_all()] == [a]
+
+
+def test_daily_fire_cap_pauses_the_job(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(60, time.time(), "chatty")
+    day = time.strftime("%Y-%m-%d", time.localtime())
+    st.db.execute("UPDATE schedules SET fires_today=?, fires_day=?"
+                  " WHERE id=?", (st.DAILY_FIRE_CAP, day, sid))
+    st.db.commit()
+    assert st.schedule_fired(sid, 60) is False
+    row = st.schedule_get(sid)
+    assert row["active"] == 0 and "fire cap" in row["last_status"]
+
+
+# ---- creator-based gating ----
+
+def test_front_schedule_asks_and_creates_a_reduced_model_job(tmp_path):
+    a = bare_agent(Store(str(tmp_path)), granted=True)
+    out = run(a.schedule_gated("in 1 hour", "anything at all", None))
+    assert out.startswith("scheduled #")
+    assert len(a.asked) == 1
+    row = a.store.schedules_all()[0]
+    assert row["creator"] == "model" and row["full_tools"] == 0
+
+
+def test_owner_schedule_from_text_creates_without_asking(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    out = a.schedule_from_text("in 1 hour", "owner job")
+    assert out.startswith("scheduled #")
+    assert a.asked == []
+    row = a.store.schedules_all()[0]
+    assert row["creator"] == "owner" and row["full_tools"] == 1
+
+
+def test_worker_schedule_asks_with_full_text_and_cadence(tmp_path):
+    a = bare_agent(Store(str(tmp_path)), granted=True)
+    text = "check the weather and tell me if it rains"
+    out = run(a.schedule_gated("every 6 hours", text, 7))
+    assert out.startswith("scheduled #")
+    tid, cmd = a.asked[0]
+    assert "every 6 hours" in cmd and text in cmd
+    row = a.store.schedules_all()[0]
+    assert row["creator"] == "model" and row["full_tools"] == 0
+
+
+def test_worker_schedule_denied_creates_nothing(tmp_path):
+    a = bare_agent(Store(str(tmp_path)), granted=False)
+    out = run(a.schedule_gated("every 6 hours", "check mail", 7))
+    assert out.startswith("denied")
+    assert a.store.schedules_all() == []
+
+
+def test_schedule_task_tool_passes_the_worker_task_id(tmp_path):
+    st = Store(str(tmp_path))
+    calls = []
+
+    class App:
+        async def schedule_gated(self, when, text, task_id):
+            calls.append((when, text, task_id))
+            return "scheduled #1"
+    run(run_tool("schedule_task", {"when": "in 1 hour", "text": "t"},
+                 ctx_for(st, tmp_path, task_id=9), app=App()))
+    assert calls == [("in 1 hour", "t", 9)]
+
+
+def test_manage_from_a_worker_asks_first(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(3600, time.time() + 3600, "owner job")
+    denied = bare_agent(st, granted=False)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "delete"},
+                       ctx_for(st, tmp_path, task_id=3), app=denied))
+    assert out.startswith("denied")
+    assert st.schedule_get(sid) is not None
+    granted = bare_agent(st, granted=True)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "delete"},
+                       ctx_for(st, tmp_path, task_id=3), app=granted))
+    assert out == f"schedule {sid} deleted"
+    assert st.schedule_get(sid) is None
+    tid, cmd = granted.asked[0]
+    assert "delete" in cmd and "owner job" in cmd
+
+
+# ---- creation limits ----
+
+def test_text_cap_refuses_longer_on_every_path(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    long = "x" * 301
+    out = run(a.schedule_gated("in 1 hour", long, None))
+    assert out.startswith("error") and "300" in out
+    out = run(a.schedule_gated("in 1 hour", long, 7))
+    assert out.startswith("error") and a.asked == []   # refused before ask
+    assert "300" in a.schedule_from_text("in 1 hour", long)
+
+
+def test_min_five_minute_cadence(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    assert "5 minutes" in a.schedule_from_text("every 2 minutes", "x")
+    assert "5 minutes" in a.schedule_from_text("*/2 * * * *", "x")
+    assert a.schedule_from_text("*/15 * * * *", "x").startswith(
+        "scheduled #")
+
+
+def test_active_job_cap(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    for i in range(a.MAX_ACTIVE_JOBS):
+        a.store.schedule_add(3600, time.time() + 3600, f"job {i}")
+    out = a.schedule_from_text("in 1 hour", "one too many")
+    assert "cap" in out
+
+
+# ---- resume policy and strict ids ----
+
+def test_resume_overdue_one_shot_is_refused(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(None, time.time() - 50, "old one-shot")
+    st.schedule_set_active(sid, False)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "resume"},
+                       ctx_for(st, tmp_path)))
+    assert out.startswith("error") and "one-time" in out
+    assert st.schedule_get(sid)["active"] == 0
+
+
+def test_strict_ids(tmp_path):
+    st = Store(str(tmp_path))
+    ctx = ctx_for(st, tmp_path)
+    for bad in (3.0, "3x", "\u00b2", None, True):
+        out = run(run_tool("manage_schedule",
+                           {"schedule_id": bad, "action": "pause"}, ctx))
+        assert out.startswith("error")
+    sid = st.schedule_add(3600, time.time() + 3600, "job")
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": str(sid), "action": "pause"}, ctx))
+    assert out == f"schedule {sid} paused"      # digit strings are fine
+
+
+# ---- cron_next: timezone and far dates ----
+
+def test_cron_next_uses_the_given_timezone():
+    from zoneinfo import ZoneInfo
+    nxt = cron_next("0 9 * * *", tz="America/New_York")
+    dt = __import__("datetime").datetime.fromtimestamp(
+        nxt, tz=ZoneInfo("America/New_York"))
+    assert (dt.hour, dt.minute) == (9, 0)
+
+
+def test_cron_next_handles_far_leap_dates():
+    nxt = cron_next("0 0 29 2 *")
+    lt = time.localtime(nxt)
+    assert (lt.tm_mon, lt.tm_mday) == (2, 29)
+    assert nxt > time.time()
+
+
+# ---- reduced tool set for scheduled workers ----
+
+def test_reduced_catalog_drops_shell_state_writes_and_extras(tmp_path):
+    ctx = ctx_for(Store(str(tmp_path)), tmp_path)
+    ctx.scheduled_reduced = True
+    names = {t["function"]["name"]
+             for t in worker_catalog(ctx, [{"function": {"name": "phone_x"}}])}
+    assert "shell" not in names and "phone_x" not in names
+    for blocked in ("remember", "skill_save", "skill_manage"):
+        assert blocked not in names
+    assert "write_file" in names
+    out = run(run_tool("shell", {"command": "echo hi"}, ctx))
+    assert "reduced tool set" in out
+    out = run(run_tool("remember", {"fact": "he likes tea"}, ctx))
+    assert "reduced tool set" in out
+    out = run(run_tool("skill_save", {"name": "x", "guide": "y"}, ctx))
+    assert "reduced tool set" in out
+
+
+def test_mcp_tools_refused_for_reduced_jobs(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+
+    class Mcp:
+        def owns(self, name):
+            return name.startswith("mcp__")
+        def risky(self, name):
+            return False
+        async def call(self, name, args):
+            return "ok"
+    a.mcp = Mcp()
+    ctx = ctx_for(a.store, tmp_path)
+    ctx.scheduled_reduced = True
+    call = {"function": {"name": "mcp__srv__read", "arguments": "{}"}}
+    out = run(a._worker_tool_inner(call, ctx, 1))
+    assert "reduced tool set" in out
+    ctx.scheduled_reduced = False
+    out = run(a._worker_tool_inner(call, ctx, 1))
+    assert out == "ok"
+
+
+# ---- quiet hours ----
+
+def test_quiet_end_is_the_next_quiet_end(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    now = time.mktime(time.localtime()[:3] + (3, 0, 0) + (0, 0, -1))
+    end = a._quiet_end(now)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    assert datetime.fromtimestamp(end, ZoneInfo("UTC")).hour == 7
+    assert end > now
+
+
+def test_quiet_hours_use_the_configured_timezone(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    a.cfg.timezone = "Asia/Kolkata"
+    # 20:00 UTC is 01:30 in Kolkata; quiet hours ending 07:00 there end
+    # at 01:30 UTC the next morning
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    ist = ZoneInfo("Asia/Kolkata")
+    now = datetime(2026, 12, 7, 20, 0, tzinfo=ZoneInfo("UTC")).timestamp()
+    end = a._quiet_end(now)
+    assert datetime.fromtimestamp(end, ist) == datetime(2026, 12, 8, 7, 0,
+                                                        tzinfo=ist)
+    assert a._in_quiet_hours() in (True, False)  # never raises
+
+
+# ---- watch actions and resume limits ----
+
+def test_watch_action_asks_before_armed(tmp_path):
+    st = Store(str(tmp_path))
+    denied = bare_agent(st, granted=False)
+    out = run(run_tool("watch", {"url": "https://example.com",
+                                 "mode": "any", "action": "summarise it"},
+                       ctx_for(st, tmp_path), app=denied))
+    assert out.startswith("denied")
+    assert st.watch_list() == []
+    granted = bare_agent(st, granted=True)
+    out = run(run_tool("watch", {"url": "https://example.com",
+                                 "mode": "any", "action": "summarise it"},
+                       ctx_for(st, tmp_path, task_id=4), app=granted))
+    assert out.startswith("watch #")
+    tid, cmd = granted.asked[0]
+    assert "summarise it" in cmd
+
+
+def test_watch_action_tasks_run_reduced(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    marked = []
+
+    async def delegate(title, brief):
+        return 5
+    a.delegate = delegate
+    a._reduced_set = lambda tid, on: marked.append((tid, on))
+    a.trace = lambda *args, **kw: None
+    w = {"id": 2, "url": "https://example.com", "action": "summarise it"}
+    run(a._watch_action(w, "changed"))
+    assert marked == [(5, True)]
+
+
+def test_resume_refuses_past_the_active_cap(tmp_path):
+    st = Store(str(tmp_path))
+    for i in range(20):
+        st.schedule_add(3600, time.time() + 3600, f"job {i}")
+    sid = st.schedule_add(3600, time.time() + 3600, "paused job")
+    st.schedule_set_active(sid, False)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "resume"},
+                       ctx_for(st, tmp_path, task_id=1),
+                       app=bare_agent(st)))
+    assert "cap" in out
+
+
+def test_cron_min_gap_checks_several_fires(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    # fires at minute 0 and 1: the first gap from a parse can be wide
+    out = a.schedule_from_text("0,1 * * * *", "too close together")
+    assert "5 minutes" in out
+
+
+def test_front_manage_asks_for_delete_but_not_pause(tmp_path):
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(3600, time.time() + 3600, "owner job")
+    denied = bare_agent(st, granted=False)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "delete"},
+                       ctx_for(st, tmp_path), app=denied))
+    assert out.startswith("denied")
+    assert st.schedule_get(sid) is not None
+    granted = bare_agent(st, granted=True)
+    out = run(run_tool("manage_schedule",
+                       {"schedule_id": sid, "action": "pause"},
+                       ctx_for(st, tmp_path), app=granted))
+    assert out == f"schedule {sid} paused"
+    assert granted.asked == []
+
+
+# ---- API end to end ----
+
+async def req(api, method, path, body=None):
+    r, w = await asyncio.open_connection("127.0.0.1", api.port)
+    data = json.dumps(body).encode() if body is not None else b""
+    w.write((f"{method} {path} HTTP/1.1\r\nHost: x\r\n"
+             f"Authorization: Bearer tok\r\n"
+             f"Content-Length: {len(data)}\r\n\r\n").encode() + data)
+    await w.drain()
+    resp = await r.read()
+    w.close()
+    head, _, payload = resp.partition(b"\r\n\r\n")
+    return int(head.split()[1]), payload
+
+
+def test_cron_api_end_to_end(tmp_path):
+    async def go():
+        st = Store(str(tmp_path))
+        agent = bare_agent(st)
+        api = AppAPI(Store(str(tmp_path)), str(tmp_path), lambda item: None,
+                     token="tok", port=0, on_control=agent._cron_control)
+        await api.start()
+        s, b = await req(api, "POST", "/v1/cron",
+                         {"when": "every 6 hours", "text": "check mail"})
+        assert s == 200 and json.loads(b)["ok"]
+        job = json.loads(b)["job"]
+        assert job["active"] and job["every_seconds"] == 21600
+        assert job["creator"] == "owner" and job["full_tools"] is True
+        sid = job["id"]
+
+        s, b = await req(api, "GET", "/v1/cron")
+        assert json.loads(b)["jobs"][0]["creator"] == "owner"
+
+        s, b = await req(api, "POST", "/v1/cron/pause", {"id": sid})
+        assert json.loads(b)["ok"]
+        s, b = await req(api, "POST", "/v1/cron/resume", {"id": sid})
+        assert json.loads(b)["ok"]
+        s, b = await req(api, "POST", "/v1/cron/mark",
+                         {"id": sid, "full_tools": False})
+        assert json.loads(b)["ok"]
+        s, b = await req(api, "GET", "/v1/cron")
+        assert json.loads(b)["jobs"][0]["full_tools"] is False
+
+        s, b = await req(api, "POST", "/v1/cron/delete", {"id": sid})
+        assert json.loads(b)["ok"]
+        s, b = await req(api, "GET", "/v1/cron")
+        assert json.loads(b)["jobs"] == []
+
+        # strict ids, past-due one-shot, long text
+        s, _ = await req(api, "POST", "/v1/cron/delete", {"id": 3.0})
+        assert s == 400
+        old = st.schedule_add(None, time.time() - 50, "old")
+        st.schedule_set_active(old, False)
+        s, b = await req(api, "POST", "/v1/cron/resume", {"id": old})
+        assert json.loads(b)["ok"] is False and "past due" in \
+            json.loads(b)["error"]
+        s, b = await req(api, "POST", "/v1/cron",
+                         {"when": "in 1 hour", "text": "x" * 301})
+        assert json.loads(b)["ok"] is False and "300" in json.loads(b)["error"]
+        await api.stop()
+    run(go())
+
+
+# ---- approval ids: unique, Telegram-matchable, show the request ----
+
+def _real_agent(tmp_path):
+    """An agent with the real approval machinery and a fake Telegram."""
+    a = object.__new__(Solus)
+    a.store = Store(str(tmp_path))
+    a.cfg = SimpleNamespace(timezone="UTC", quiet_start=23, quiet_end=7,
+                            worker_timeout=600)
+    a._current_msg_id = 12
+    a.pending_approvals = {}
+    a.appapi = None
+    a.trace = lambda *args, **kw: None
+    sent, edits, cbs = [], [], []
+
+    class TG:
+        async def send(self, text, reply_to=None, buttons=None):
+            sent.append((text, buttons))
+            return len(sent)
+
+        async def answer_callback(self, cid, text=""):
+            cbs.append(text)
+
+        async def edit_message(self, mid, text):
+            edits.append(text)
+    a.tg = TG()
+    a._sent, a._edits, a._cbs = sent, edits, cbs
+    return a
+
+
+def _tap(a, data):
+    return run(a._callback({"data": data, "callback_id": "c",
+                            "message_id": 99}))
+
+
+def test_front_schedule_approval_works_through_telegram_callback(tmp_path):
+    a = _real_agent(tmp_path)
+
+    async def go():
+        t = asyncio.create_task(
+            a.schedule_gated("in 1 hour", "check the news", None))
+        await asyncio.sleep(0.05)
+        text, buttons = a._sent[0]
+        assert "check the news" in text and "reduced tools" in text
+        approve = [d for _, d in buttons if d.startswith("ap:")
+                   and not d.endswith(":always")][0]
+        await a._callback({"data": approve, "callback_id": "c",
+                           "message_id": 99})
+        return await t
+    out = run(go())
+    assert out.startswith("scheduled #") and "not read-only" in out
+    assert a.store.schedules_all()[0]["creator"] == "model"
+    # the card is edited to show the request, not "Task #id"
+    assert "check the news" in a._edits[0] and "Task #" not in a._edits[0]
+
+
+def test_two_gated_calls_in_a_turn_never_answer_each_other(tmp_path):
+    a = _real_agent(tmp_path)
+
+    async def go():
+        t1 = asyncio.create_task(a.schedule_gated("in 1 hour", "first", None))
+        t2 = asyncio.create_task(a.schedule_gated("in 2 hours", "second",
+                                                  None))
+        await asyncio.sleep(0.05)
+        assert len(a._sent) == 2 and len(a.pending_approvals) == 2
+        card = {("first" in t): [d for _, d in b] for t, b in a._sent}
+        ap1 = [d for d in card[True] if d.startswith("ap:")][0]
+        den2 = [d for d in card[False] if d.startswith("deny:")][0]
+        assert ap1.split(":")[1] != den2.split(":")[1]     # distinct ids
+        await a._callback({"data": ap1, "callback_id": "c",
+                           "message_id": 1})
+        await a._callback({"data": den2, "callback_id": "c",
+                           "message_id": 2})
+        return await t1, await t2
+    r1, r2 = run(go())
+    assert r1.startswith("scheduled #") and r2.startswith("denied")
+    assert [r["text"] for r in a.store.schedules_all()] == ["first"]
+
+
+def test_second_gate_on_the_same_task_gets_its_own_card(tmp_path):
+    a = _real_agent(tmp_path)
+
+    async def go():
+        t1 = asyncio.create_task(a._ask_approval(7, "one", ""))
+        t2 = asyncio.create_task(a._ask_approval(7, "two", ""))
+        await asyncio.sleep(0.05)
+        assert len(a.pending_approvals) == 2        # nothing overwritten
+        ids = sorted(a.pending_approvals)
+        for i in ids:
+            a.pending_approvals[i]["granted"] = (i == 7)
+            a.pending_approvals[i]["event"].set()
+        return await t1, await t2
+    assert sorted(run(go())) == [False, True]
+
+
+def test_unknown_callback_id_is_not_waiting(tmp_path):
+    a = _real_agent(tmp_path)
+    _tap(a, "ap:424242")
+    assert a._cbs == ["Not waiting"]
+
+
+def test_cancelled_approval_closes_card_and_frees_the_slot(tmp_path):
+    a = _real_agent(tmp_path)
+
+    async def go():
+        t = asyncio.create_task(a._ask_approval(7, "echo hi", ""))
+        await asyncio.sleep(0.05)
+        assert 7 in a.pending_approvals
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    run(go())
+    assert a.pending_approvals == {}       # no slot left to lock on
+    assert a._edits and "cancelled" in a._edits[0]
+
+
+def test_timed_out_approval_closes_card_and_refuses(tmp_path):
+    a = _real_agent(tmp_path)
+
+    async def go():
+        real_wait_for = asyncio.wait_for
+
+        async def short(coro, timeout):
+            return await real_wait_for(coro, 0.05)
+        asyncio.wait_for = short
+        try:
+            return await a._ask_approval(9, "echo hi", "")
+        finally:
+            asyncio.wait_for = real_wait_for
+    assert run(go()) is False
+    assert a.pending_approvals == {}
+    assert a._edits and "timed out" in a._edits[0]
+
+
+# ---- deduped delegate and boot pruning ----
+
+def test_deduped_watch_task_is_not_marked_reduced(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    tid = a.store.task_create("watch #2: summarise it", "b")
+    marked = []
+
+    async def delegate(title, brief, **kw):
+        return tid                      # dedupes onto the running task
+    a.delegate = delegate
+    a._reduced_set = lambda t, on: marked.append(t)
+    a.trace = lambda *args, **kw: None
+    run(a._watch_action({"id": 2, "url": "https://x.example",
+                         "action": "summarise it"}, "changed"))
+    assert marked == []
+
+
+def test_boot_prunes_stale_reduced_marks(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    live = a.store.task_create("live", "b")
+    a._reduced_set(live, True)
+    a._reduced_set(9999, True)
+    a._prune_reduced()
+    assert a._reduced_get(live) and not a._reduced_get(9999)
+
+
+def test_deduped_scheduled_run_reports_skipped(tmp_path):
+    import inspect
+    src = inspect.getsource(Solus._schedule_loop) \
+        if hasattr(Solus, "_schedule_loop") else ""
+    assert "skipped (already running)" in src or \
+        "skipped (already running)" in inspect.getsource(Solus)
+
+
+def test_failed_task_keeps_reduced_mark_done_drops_it(tmp_path):
+    a = bare_agent(Store(str(tmp_path)))
+    failed = a.store.task_create("failed one", "b")
+    done = a.store.task_create("done one", "b")
+    a.store.task_finish(failed, "failed", "x", [])
+    a.store.task_finish(done, "done", "y", [])
+    for tid in (failed, done, 999):
+        a._reduced_set(tid, True)
+    a._prune_reduced()
+    assert a._reduced_get(failed)
+    assert not a._reduced_get(done) and not a._reduced_get(999)
+
+
+def test_list_schedules_shows_skipped_after_a_deduped_fire(tmp_path):
+    """Behavioural: run the real _schedule_loop over a due job whose
+    delegate dedups, then read what list_schedules shows."""
+    from solus.tools import _list_schedules
+    st = Store(str(tmp_path))
+    sid = st.schedule_add(3600, time.time() - 5, "check the news",
+                          creator="owner", full_tools=True)
+    a = bare_agent(st)
+    a._stopping = False
+    a.cfg.data_dir = str(tmp_path)
+    a._schedule_runs = set()
+    a.trace = lambda *x, **k: None
+    a._in_quiet_hours = lambda: False
+
+    async def fresh(title, brief):
+        return 5, False                   # a same-title task is running
+    a._delegate_fresh = fresh
+
+    async def go():
+        loop_t = asyncio.create_task(a._schedule_loop())
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if st.schedule_get(sid)["last_status"]:
+                break
+        a._stopping = True
+        loop_t.cancel()
+        try:
+            await loop_t
+        except asyncio.CancelledError:
+            pass
+    run(go())
+    assert st.schedule_get(sid)["last_status"] == "skipped (already running)"
+    out = _list_schedules({}, ctx_for(st, tmp_path), None)
+    assert "last skipped (already running)" in out

@@ -1,0 +1,221 @@
+"""Phone retest fixes: declined offer consumed, double delivery, RSS, titles."""
+
+import asyncio
+import json
+import time
+
+import os
+
+from solus import tools
+from solus.agent import Solus, CHAT_SESSION, _unique_files
+from test_core import FakeTG, MockLLMServer, make_app, make_cfg, run
+
+# ---- round 27: a declined offer is consumed ----
+
+
+def _live_offer(app, tid):
+    app.store.kv_set("rerun_offer", json.dumps([tid]))
+    app.store.kv_set("rerun_offer_ts", str(time.time()))
+
+
+def test_declined_offer_is_consumed(tmp_path):
+    script = [{"content": "ok"}]
+    app, srv = make_app(tmp_path, script)
+    tid = app.store.task_create("Rashtrakuta history", "brief", origin_msg=3)
+    app.store.task_finish(tid, "done", "done", [])
+    _live_offer(app, tid)
+    run(app.handle({"text": "no", "message_id": 10}))
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert texts[-1] == "Got it."
+    assert app.store.kv_get("rerun_offer", "[]") == "[]"
+    # a later bare yes finds nothing to answer
+    run(app.handle({"text": "yes", "message_id": 11}))
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert texts[-1] == "Yes to what? Tell me the task."
+    # and nothing was rerun
+    assert not any("rerun" in t["title"] for t in app.store.tasks(5))
+    assert len(app.store.tasks(5)) == 1
+    srv.stop()
+
+
+def test_declined_offer_emoji_consumes_too(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "ok"}])
+    tid = app.store.task_create("Yadav history", "brief", origin_msg=3)
+    app.store.task_finish(tid, "done", "done", [])
+    _live_offer(app, tid)
+    run(app.handle({"text": "\U0001F44E", "message_id": 10}))
+    assert app.store.kv_get("rerun_offer", "[]") == "[]"
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert texts and texts[-1] == "Got it."
+    srv.stop()
+
+
+def test_no_without_offer_unchanged(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "fair enough"}])
+    run(app.handle({"text": "no", "message_id": 10}))
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert texts[-1] == "fair enough"     # model answered, nothing consumed
+    srv.stop()
+
+
+
+# ---- fix 2: one deliverable per task ----
+
+from solus.agent import _one_per_kind
+
+
+def test_one_per_kind_keeps_newest(tmp_path):
+    old = tmp_path / "rashtrakuta_history.pdf"
+    new = tmp_path / "Rashtrakuta_Empire_History.pdf"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    os.utime(old, (1000, 1000))
+    os.utime(new, (2000, 2000))
+    assert _one_per_kind([str(old), str(new)]) == [str(new)]
+
+
+def test_one_per_kind_keeps_different_kinds(tmp_path):
+    pdf = tmp_path / "a.pdf"
+    png = tmp_path / "a.png"
+    pdf.write_bytes(b"p")
+    png.write_bytes(b"i")
+    assert sorted(_one_per_kind([str(pdf), str(png)])) == [str(pdf), str(png)]
+
+
+def test_worker_collapses_duplicate_deliverables(tmp_path):
+    script = {"front": [{"tool_calls": [("delegate_task",
+                                         {"title": "Rash pdf",
+                                          "brief": "b"})]},
+                        {"content": "on it"}],
+              "worker": [{"content": "done report"}]}
+    app, srv = make_app(tmp_path, script)
+
+    async def fake_worker(task_id, title, brief, _retry=False, **k):
+        old = tmp_path / "old.pdf"
+        new = tmp_path / "new.pdf"
+        old.write_bytes(b"o")
+        new.write_bytes(b"n")
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+        ctx = tools.ToolContext(app.cfg, app.store)
+        ctx.multi = False
+        ctx.files = [str(old), str(new)]
+        real = ctx.files
+        ctx.files = _unique_files(real)
+        if not ctx.multi:
+            ctx.files = _one_per_kind(ctx.files)
+        app.store.task_finish(task_id, "done", "ok", ctx.files)
+        await app.results.put({"task_id": task_id, "ok": True, "text": "ok",
+                               "files": ctx.files, "caveat": ""})
+    app._worker_run = fake_worker
+    run(app.handle({"text": "rash pdf", "message_id": 1}))
+    import asyncio as _a
+    async def wait():
+        d = _a.create_task(app._delivery_loop())
+        try:
+            for _ in range(200):
+                if any(k == "doc" for k, _ in app.tg.sent):
+                    return
+                await _a.sleep(0.02)
+        finally:
+            d.cancel()
+    run(wait())
+    docs = [b for k, b in app.tg.sent if k == "doc"]
+    assert docs == [str(tmp_path / "new.pdf")]
+    srv.stop()
+
+
+# ---- fix 3: shell output never inflates memory ----
+
+
+def test_shell_huge_output_capped(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools._shell({"command": "yes ABCDEFGH | head -c 30000000"},
+                           ctx, app))
+    srv.stop()
+    assert out.startswith("exit 0")
+    assert len(out) <= 8100            # 30MB in, ~8KB out
+
+
+def test_shell_output_and_exit_code(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools._shell({"command": "echo hi; exit 3"}, ctx, app))
+    srv.stop()
+    assert out == "exit 3\nhi\n"
+
+
+# ---- fix 4: title is derived from the brief, never the literal "task" ----
+
+
+def test_delegate_missing_title_derives_from_brief(tmp_path):
+    script = [
+        {"tool_calls": [("delegate_task",
+                         {"title": "task",
+                          "brief": "write a one page history of the Yadava "
+                                   "dynasty as a PDF"})]},
+        {"content": "on it"},
+    ]
+    app, srv = make_app(tmp_path, script)
+    ordered = __import__("test_core").ordered_workers
+    ordered(app)
+    run(app.handle({"text": "write a one page history of the Yadava dynasty "
+                            "as a PDF", "message_id": 1}))
+    srv.stop()
+    titles = [t["title"] for t in app.store.tasks(5)]
+    assert titles and titles[0] != "task"
+    assert "Yadava" in titles[0]
+
+
+def test_delegate_empty_title_derives_from_brief(tmp_path):
+    script = [
+        {"tool_calls": [("delegate_task",
+                         {"brief": "compare Galaxy S26 and iPhone 17 prices"})]},
+        {"content": "on it"},
+    ]
+    app, srv = make_app(tmp_path, script)
+    __import__("test_core").ordered_workers(app)
+    run(app.handle({"text": "compare Galaxy S26 and iPhone 17 prices",
+                    "message_id": 1}))
+    srv.stop()
+    titles = [t["title"] for t in app.store.tasks(5)]
+    assert titles and "Galaxy" in titles[0]
+
+
+# ---- fix 5: price PDFs fetch more sources before shipping ----
+
+
+def _price_ctx(app):
+    app.cfg.require_search = True
+    ctx = tools.ToolContext(app.cfg, app.store)
+    ctx.searches = 3
+    return ctx
+
+
+def test_price_guard_bounces_under_three_model_pages(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = _price_ctx(app)
+    ctx.fetched_urls = ["https://www.apple.com/in/shop/buy-iphone/iphone-17"]
+    args = {"title": "Galaxy S26 vs iPhone 17 price in India",
+            "body": "## Prices\n- iPhone 17 256GB: Rs 99,900\n",
+            "filename": "p"}
+    out = tools._pdf(args, ctx, app)
+    assert out.startswith("error: this price/spec")
+    assert "variant" in out and "shop page" in out
+    srv.stop()
+
+
+def test_price_guard_passes_with_three_model_pages(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = _price_ctx(app)
+    ctx.fetched_urls = [
+        "https://www.apple.com/in/shop/buy-iphone/iphone-17",
+        "https://www.smartprix.com/mobiles/samsung-galaxy-s26-ppd1",
+        "https://www.gsmarena.com/samsung_galaxy_s26/review-2.php"]
+    args = {"title": "Galaxy S26 vs iPhone 17 price in India",
+            "body": "## Prices\n- iPhone 17 256GB: Rs 99,900\n"
+                    "- Galaxy S26 base: Rs 87,999\n",
+            "filename": "p"}
+    assert tools._pdf(args, ctx, app).startswith("built")
+    srv.stop()

@@ -1,0 +1,180 @@
+# Solus design notes
+
+Constraints that hold for everything below: free models and free tools only (NIM and OpenRouter free tiers), runs on the phone, the Python agent is the brain and the Android app is only the interface (docs/APP_INTERFACE.md), no hardcoded provider rates (configured or learned), every behavior knob lives in config.yaml with a default (docs/DEPLOY-A34.md section 7), and secrets never go through chat.
+
+## 1. Capability parity
+
+Target: everything the owner's Instinct can do, Solus can do, on the same free-only terms. Status is what the code and tests say today.
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| Forever chat with layered memory | Landed | One continuous chat, rolling summary with versions and rebuild from archive, facts with trust tags, dated recall, daily notes, nightly pass, memory files (USER, MEMORY, PEOPLE, PROJECTS), standing rules kept outside the summary, forget that scrubs archive, summaries and files. |
+| Fragment stitching and mid-task steering | In test | Merging a burst of short messages into one request and redirecting a running task from chat. |
+| Background workers with verification | Landed, one part queued | Uncapped worker pool, per-worker timeout, approval gates, tentative-fact gate. Queued: a verify step before a worker's final report, and stable worker names in delivery lines. |
+| Web research with sources | Partly landed | web_search and web_fetch with untrusted-content wrapping and the weak-source gate. Missing: a source list attached to every research answer in a fixed shape, and a cross-check pass for claims that rest on one page. |
+| Scheduled reminders and follow-ups | Landed | Reminders, cron-style schedules, watches, the commitments ledger (promises with due dates, overdue ones surface in the heartbeat). |
+| Notes and document saving | Landed | Daily notes, memory files the owner edits, write_file under out/, memory export to markdown. |
+| File ingest and export | Partly landed | read_document, pdf, file_done, export. Missing: large-file chunked ingest with progress (the WhatsApp import below is the first user of that pattern). |
+| WhatsApp history import | Queued, designed below | Per-chat export .txt or .zip into memory. |
+| Long-horizon task tracking | Partly landed | Tasks with plans and notes, sustained goals, commitments. Missing: a single owner-facing "open threads" view that joins goals, tasks and promises, and weekly review of stale ones. |
+
+Roadmap after the current queue, in order: (1) source-cited research answers, (2) verify step and stable names for workers, (3) chunked file ingest, (4) open-threads view and weekly review. Nothing on the list needs a paid API. Anything that would (paid search, hosted embeddings, paid speech) is out of scope; local or free-tier alternatives only.
+
+## 2. WhatsApp history import
+
+Goal: a fresh install starts warm. The owner exports a chat from WhatsApp (per chat, "without media") and gives the .txt or .zip to the app.
+
+Parsing (in code, never by the model): Android and iOS bracketed headers, US am/pm, 24 hour, dotted (German), dashed, ISO, and CJK/Korean am/pm markers. Direction marks, narrow no-break spaces and the BOM are stripped from headers only, bodies are kept as written. Lines with no date header join the previous message. System lines (encryption notice, joins, subject changes) take a separate path and are only counted. Media-omitted and deleted-message markers are skipped and counted. A zip is read in memory (largest .txt, size capped).
+
+Dates: the day/month order is inferred from the file's unambiguous dates. When every date fits both readings the file is flagged `dates_ambiguous` and the import cannot start until the owner sends `date_order` (dmy or mdy); the staged dates are recomputed if the choice differs from the placeholder. Never a silent guess.
+
+Contract:
+- Stage is the dry run: parse, dedupe, store the lines in `import_msgs`, return counts, senders, date range and a receipt. Nothing reaches memory.
+- Start is the explicit approval: it needs `approve: true`, the owner's sender name, and `date_order` when ambiguous.
+- Append-only and idempotent: every line gets a content hash (sender, timestamp text, body). Lines seen in an earlier import are dropped at staging, so a re-import adds nothing twice. Facts also dedupe on text.
+- Resumable: the cursor and the facts of each batch commit together. A kill loses at most one batch; at boot a `running` import is continued (`import.auto_resume`) or marked `interrupted` for the app to resume.
+- Receipt: lines in file, messages, duplicates, system lines, media or deleted skipped, lines withheld because they held a secret, facts stored.
+
+Trust and dates:
+- Every imported fact has source `whatsapp_import` and is always tentative, never auto-confirmed.
+- The owner's own lines give trust `owner` (still tentative). Other participants' lines give the new trust value `peer`: recallable, never able to confirm or overwrite an owner fact.
+- A fact keeps the day it was said (the model's date when it lies inside the batch's range, else the batch's last day), never the import day. Imported facts never supersede live facts; conflicts are left for the nightly pass.
+- The chat is untrusted data: the prompt says so, lines holding a secret are never sent, other lines are masked, and facts that look like secrets are dropped.
+
+Extraction and pacing: one model call per batch (`import.batch_messages` lines and `import.batch_chars`), background and light, through the normal learned provider pacer plus `import.pace_s` between batches. A batch that keeps failing (`import.retries`) pauses the import with the error. `import.max_facts` caps one import. Deviation from the research plan: facts are written straight to memory as tentative rows with their original dates instead of going through daily_notes first; the nightly dream still curates tentative facts. Revisit if the nightly pass proves too small for a large import.
+
+Cleanup and forget: staged lines are deleted when the import finishes or is cancelled (`import.keep_raw` false). While staged they, and the imported memory rows, are scrubbed by forget like everything else.
+
+## 3. Behavior parity
+
+How Solus should act, tested as behaviors by the dogfood tester. Status is the honest state of the code.
+
+| Behavior | Status |
+| --- | --- |
+| Immediate light acknowledgment of every message, full answer when ready | Landed (reaction first), to be re-verified end to end |
+| Fragment chains stitched into one instruction before acting | In test |
+| Work loops keep running until told to stop (goals, watches, schedules) | Landed for goals and schedules; worker loops need a check |
+| Claims only after verification, tested before "done" | Partly: the weak-source gate and file checks exist; the worker verify step is queued |
+| No routine chatter; interrupt only for decisions, blockers, real results | Partly landed, needs an audit of every unprompted send |
+| Mid-task steering redirects running work to the latest instruction | In test |
+
+## 4. Deployment: hosted sandbox
+
+Target: Solus is always on, like the owner's Instinct, on a free hosted
+sandbox. The Android app stays a client; on-device Termux mode stays a
+config option, not a separate codebase.
+
+Topology:
+- One persistent backend process on the sandbox: the same agent plus the
+  app API, bound to 0.0.0.0 behind the provider's TLS. The app connects
+  to the provider URL with the app token. Telegram stays a channel on the
+  same backend.
+- Resource envelope: the design target is 1 CPU core and 2 GB RAM, set by
+  the owner. The backend plus the worker sandbox must run comfortably
+  there: SQLite, no heavy services, bounded local concurrency (the
+  uncapped rule covers provider calls; local execution gets a config knob
+  sized for 2 GB). Oracle Always Free covers the target with headroom.
+  Google's e2-micro (1 GB) is below spec and Railway free (~0.5 GB) is
+  well below: degraded fallbacks where worker timeouts, memory limits and
+  local concurrency tune down via config, never the design target.
+- Storage: SQLite plus files under one data directory. State stays
+  portable: export is the db, config and memory files; moving providers
+  is copy, configure, start. No provider-specific services.
+- Boot recovery on a remote sandbox: restarts, redeploys and idle reclaim
+  are routine. Everything in flight is in the db (queued turns, tasks,
+  imports, schedules), so a boot resumes or parks it exactly as on the
+  phone. Oracle's idle reclaim is met with keep-alive load, configurable.
+- Auth: the app token and lockout policy stay; on hosted mode the token
+  comes from config or the environment, never regenerated per boot, and
+  never logged. Plain HTTP never leaves the provider's TLS edge.
+- Zero cost stands: free hosting tier only, free models only, no paid
+  add-ons. If a tier shrinks, the portable state makes migration an
+  afternoon, and the fallback tier config keeps Solus running meanwhile.
+
+## 5. Agent execution sandbox
+
+"a solus that has its own sandbox and stuff": Solus the agent gets its own
+workspace on the host, like its owner's Instinct. It writes and runs code,
+clones repos, builds and tests artifacts, and manages files, as a
+capability of the agent, not only as hosting.
+
+- Workspace: a directory tree Solus owns (workspace/), separate from the
+  data directory. Files it produces are addressable by path and surfaced
+  to the app through the existing file API.
+- Execution: worker code runs as subprocesses with hard limits, in the
+  host sandbox. Limits are all configurable with defaults sized for the
+  1 core / 2 GB target: wall timeout per command, CPU seconds, memory cap,
+  output cap, workspace disk quota, and a local-execution concurrency knob
+  (bounded by default; the owner's uncapped rule applies to provider
+  calls, not to local processes). Commands never run as root.
+- Network: off by default for executed code; allow-listed hosts only when
+  a task needs it (clone a repo the owner named). Same net policy module
+  as the tools.
+- Isolation: phase 1 is rlimits plus the net policy inside the host
+  sandbox (which is itself the isolation boundary). Phase 2 adds bubblewrap
+  or an equivalent when the host provides it, detected at boot, never
+  required. No Docker, no paid sandboxes, zero cost.
+- Verified artifacts: sandboxed workers produce artifacts (code, builds,
+  files), and a worker's final report requires the verify step: run the
+  tests or the check command, and only then report done. This closes the
+  queued "worker verify" item and the behavior-parity rule "claims only
+  after verification".
+- Audit: every executed command is logged (command, exit, duration,
+  truncated output) and visible through the diagnostics API.
+
+## 6. Environment parity: what the owner's Instinct has, mapped to Solus
+
+Status per item: landed, queued, or gap. "Free path" says how Solus gets
+it at zero cost. Everything assumes the 1 core / 2 GB target.
+
+1. Sandbox (shell, persistent workspace, code execution).
+   Queued: the execution sandbox of section 5. Free path: the host
+   sandbox itself plus rlimits; workspace is a plain directory. At
+   1 core / 2 GB: one heavy build at a time, bounded by the local
+   concurrency knob; SQLite and the agent share the budget.
+2. Persistent memory.
+   Landed: layered memory (facts with trust, rolling summary, daily
+   notes, nightly pass) and the owner-editable memory files. Fits easily
+   in 2 GB; the nightly pass is one background model call chain.
+3. Secrets vault.
+   Landed equivalent: the app's key screens write to the encrypted store
+   on the backend; keys are never printed, committed or sent in chat.
+   Hosted mode: the store lives on the sandbox disk, config holds no
+   secrets, token from env.
+4. Scheduled wakes, reminders, follow-ups.
+   Landed for reminders, schedules and watches (cron-style, in-process
+   loop). Queued hardening: durable wake state survives sandbox restarts
+   via boot recovery (already the pattern for tasks and imports). Always-on
+   hosting makes this reliable in a way on-device cannot.
+5. Subagents and parallel workers.
+   Landed: background workers, uncapped provider-call concurrency.
+   Upgrade path: sandboxed artifact workers (section 5) so workers produce
+   and verify files, not only text. At 1 core / 2 GB: text workers are
+   free (they wait on providers); artifact workers are bounded locally.
+6. Web research with sources.
+   Queued: web_search and web_fetch exist with the untrusted-content
+   wrapping and the weak-source gate; what is missing is a source list on
+   every research answer and a cross-check pass. Free path: free search
+   options under evaluation by the research loop; no paid search API.
+7. Chat history access and import.
+   Queued: the WhatsApp import of section 2 (stage, approve, resumable
+   batches, peer trust, original dates). Cheap at 2 GB: one light model
+   call per batch, paced.
+8. Notes and document saving to GitHub.
+   Queued: notes and documents save locally today (daily notes, memory
+   files, out/). The GitHub path needs the owner's PAT in the vault and a
+   push path, reusing the existing key-screen pattern: the app adds a key,
+   the backend commits and pushes to a notes repo. No new spend.
+9. File handling: ingest, export, a downloads-folder equivalent.
+   Partly landed: read_document, pdf, export, file_done. Queued: chunked
+   large-file ingest with progress (the import's staging pattern is the
+   template) and a stable workspace listing for the app.
+10. Multi-channel.
+    Telegram exists; the app chat exists. WhatsApp has no free API for
+    personal numbers: honest gap. Free path if it ever matters: import
+    (item 7) covers history; live WhatsApp stays out of scope unless a
+    free, terms-compliant bridge exists.
+
+Impossible free, stated plainly: live WhatsApp messaging for personal
+numbers, paid search or embedding APIs, anything needing a paid sandbox.
+Everything else above is built or buildable at zero cost.

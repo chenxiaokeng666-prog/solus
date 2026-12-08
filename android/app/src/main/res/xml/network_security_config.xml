@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext is allowed app-wide because the WebView browser backend must follow
+  servers that redirect to plain http (some public sites still 308 to http).
+  The agent never sends credentials through the browser; cookies live in the
+  WebView jar per site. Provider API keys travel over https via the embedded
+  Python (httpx), which does not read this platform config.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

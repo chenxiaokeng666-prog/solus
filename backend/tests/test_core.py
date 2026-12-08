@@ -1,0 +1,2484 @@
+"""Core tests with a scripted mock OpenAI server and a fake Telegram."""
+
+import asyncio
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from solus import reacts
+from solus.agent import Solus, _clean, _first_line
+from solus.config import Config, Provider
+from solus.llm import LLM, AllProvidersDown
+from solus.store import Store
+from solus import tools
+
+
+class MockLLMServer:
+    """Serves scripted /chat/completions responses in order."""
+
+    def __init__(self, script):
+        # script: list of dicts: {"status": int} or {"content": str} or
+        # {"tool_calls": [(name, args_dict), ...]}
+        self.script = script if isinstance(script, dict) else list(script)
+        self.requests = []
+        self._lock = threading.Lock()
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(inner_self):
+                n = int(inner_self.headers.get("Content-Length", 0))
+                body = json.loads(inner_self.rfile.read(n) or b"{}")
+                with self._lock:
+                    self.requests.append(body)
+                    if isinstance(self.script, dict):     # routed by lane
+                        sysmsg = str((body.get("messages") or [{}])[0]
+                                     .get("content", ""))
+                        lane = "worker" if "background worker" in sysmsg \
+                            else "front"
+                        q = self.script.get(lane, [])
+                        step = q.pop(0) if q else {"content": "?"}
+                    else:
+                        step = self.script.pop(0) if self.script else {"content": "?"}
+                status = step.get("status", 200)
+                if status != 200:
+                    payload = {"error": {"message": f"mock {status}"}}
+                else:
+                    msg = {"content": step.get("content", ""), "role": "assistant"}
+                    if "tool_calls" in step:
+                        msg["tool_calls"] = [
+                            {"id": f"call_{i}", "type": "function",
+                             "function": {"name": nm, "arguments": json.dumps(a)}}
+                            for i, (nm, a) in enumerate(step["tool_calls"])]
+                    payload = {"choices": [{"message": msg,
+                                            "finish_reason": step.get("finish", "stop")}]}
+                data = json.dumps(payload).encode()
+                inner_self.send_response(status)
+                inner_self.send_header("Content-Type", "application/json")
+                for hk, hv in (step.get("headers") or {}).items():
+                    inner_self.send_header(hk, hv)
+                inner_self.send_header("Content-Length", str(len(data)))
+                inner_self.end_headers()
+                inner_self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def stop(self):
+        self.httpd.shutdown()
+
+
+class FakeTG:
+    def __init__(self):
+        self.sent = []          # ("text", body) / ("doc", path) / ("photo", path)
+        self.reacts = []        # (message_id, emoji)
+        self.chat_id = 1
+
+    async def send(self, text, reply_to=None, buttons=None):
+        self.sent.append(("text", text))
+        return len(self.sent)
+
+    async def send_document(self, path, caption=""):
+        self.sent.append(("doc", path))
+
+    async def send_photo(self, path, caption="", reply_to=None):
+        self.sent.append(("photo", path))
+
+    async def react(self, message_id, emoji="\U0001f440"):
+        self.reacts.append((message_id, emoji))
+
+    async def answer_callback(self, callback_id, text=""):
+        self.sent.append(("cb", text))
+
+    def typing_start(self):
+        self.typing_shown = getattr(self, "typing_shown", 0) + 1
+
+    async def typing_stop(self):
+        pass
+
+    async def edit_message(self, message_id, text):
+        self.sent.append(("edit", text))
+
+    async def typing(self):
+        pass
+
+    async def file_bytes(self, fid):
+        return b"\xff\xd8\xff"  # fake jpeg
+
+
+def make_cfg(tmp_path, providers):
+    return Config(
+        telegram_token_env="X", allowed_users=[1], providers=providers,
+        data_dir=str(tmp_path), max_workers=2, reminder_poll=1,
+        auto_memory=False)
+
+
+def make_app(tmp_path, script, two_providers=False):
+    srv = MockLLMServer(script)
+    provs = [Provider(name="p1", base_url=srv.url, api_key_env="K1", model="m1")]
+    if two_providers:
+        provs.append(Provider(name="p2", base_url=srv.url, api_key_env="K1",
+                              model="m2"))
+    import os
+    os.environ["K1"] = "test"
+    cfg = make_cfg(tmp_path, provs)
+    cfg.require_search = False      # search guard has its own tests
+    app = Solus(cfg, Store(cfg.data_dir), LLM(cfg), FakeTG())
+    if not isinstance(script, dict):
+        # an in-order list script is only deterministic if the worker
+        # cannot reach the mock before the front turn that started it has
+        # consumed its own steps (race under xdist). Dict scripts are
+        # routed by lane and need no ordering.
+        async def _ordered_run(*a, **k):
+            async with app.front_lock:
+                pass
+            # looked up late so tests that patch Solus._worker_run still win
+            return await type(app)._worker_run(app, *a, **k)
+        app._worker_run = _ordered_run
+    return app, srv
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def ordered_workers(app):
+    """Scripted replies are consumed in call order: make a worker wait for
+    the front turn that started it, so the script order is deterministic."""
+    orig = app._worker_run
+
+    async def _ordered_run(*a, **k):
+        async with app.front_lock:
+            pass
+        return await orig(*a, **k)
+    app._worker_run = _ordered_run
+
+
+# ---------- provider chain ----------
+
+def test_failover_on_429(tmp_path):
+    app, srv = make_app(tmp_path, [
+        {"status": 429, "headers": {"Retry-After": "60"}},
+        {"content": "second wins"}], two_providers=True)
+    msg = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    assert msg["content"] == "second wins"
+    assert app.llm._down_until["p1"] > time.time()
+    srv.stop()
+
+
+def test_all_down_raises(tmp_path):
+    app, srv = make_app(tmp_path, [{"status": 429}, {"status": 429}],
+                        two_providers=False)
+    with pytest.raises(AllProvidersDown):
+        run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    srv.stop()
+
+
+# ---------- front agent ----------
+
+def test_quick_answer_short_and_direct(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "Pune. Next question?"}])
+    run(app.handle({"text": "where do I live?", "message_id": 1}))
+    assert app.tg.sent == [("text", "Pune. Next question?")]
+    srv.stop()
+
+
+def test_delegate_flow_ack_then_result_with_file(tmp_path):
+    script = {"front": [
+        {"tool_calls": [("delegate_task", {"title": "Obsidian vs Notion",
+                                           "brief": "compare and PDF"})]},
+        {"content": "On it, back in a few minutes."}],
+        "worker": [
+        {"tool_calls": [("pdf", {"title": "Obsidian vs Notion",
+                                 "body": "## Why\n- local files\n- free",
+                                 "pick": "Obsidian", "filename": "cmp.pdf",
+                                 "sources": ["obsidian.md, 2026"]})]},
+        {"tool_calls": [("file_done", {"path": "out/cmp.pdf"})]},
+        {"content": "Pick Obsidian. Free without limits, local Markdown "
+                    "files, works offline."}]}
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            await app.handle({"text": "compare obsidian and notion, pdf please",
+                              "message_id": 1})
+            # wait for worker + delivery
+            for _ in range(400):
+                if any(k == "doc" for k, _ in app.tg.sent):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError("worker never delivered")
+        finally:
+            delivery.cancel()
+
+    run(asyncio.wait_for(go(), timeout=60))
+
+    kinds = [k for k, _ in app.tg.sent]
+    # ack is the reaction, not a filler line: no text until the result
+    assert not any(k == "text" and "On it" in b for k, b in app.tg.sent)
+    assert app.tg.reacts  # 👀 on arrival
+    # Q: the milestone progress message came first (writing the PDF),
+    # then the fresh delivery: result line, then the document
+    assert kinds[0] == "text" and "writing the PDF" in app.tg.sent[0][1]
+    assert kinds[1] == "text" and "Obsidian" in app.tg.sent[1][1]
+    assert kinds[2] == "doc" and app.tg.sent[2][1].endswith("cmp.pdf")
+    assert len(app.tg.sent) == 3
+    # task ledger
+    rows = app.store.tasks()
+    assert rows[0]["status"] == "done"
+    srv.stop()
+
+
+def test_chat_stays_free_while_worker_runs(tmp_path):
+    # routed by lane so the front and the worker never steal each other's
+    # scripted replies, whatever the thread timing
+    script = {
+        "front": [
+            {"tool_calls": [("delegate_task", {"title": "slow", "brief": "b"})]},
+            {"content": "On it."},
+            # steering judge: "you there?" is a status ping, not an amendment
+            {"content": "NO"},
+            # front answers a second message while the worker sleeps
+            {"content": "Still working on it."},
+        ],
+        "worker": [
+            {"tool_calls": [("shell", {"command": "sleep 2"})]},
+            {"content": "worker done"},
+        ],
+    }
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        t1 = asyncio.create_task(
+            app.handle({"text": "do a slow thing", "message_id": 1}))
+        await asyncio.sleep(0.3)  # worker is sleeping now
+        t2 = asyncio.create_task(
+            app.handle({"text": "you there?", "message_id": 2}))
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=10)
+
+    run(go())
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert "Still working on it." in texts
+    srv.stop()
+
+
+def test_new_keeps_the_thread_and_memory(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.store.add_message("chat", "user", "old")
+    app.store.remember("fact", "owner lives in Pune")
+    run(app.handle({"text": "/new", "message_id": 1}))
+    assert [m["content"] for m in app.store.history("chat", 10)] == ["old"]
+    assert "Pune" in app.store.recall("where pune")[0]
+    srv.stop()
+
+
+def test_stop_cancels(tmp_path):
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "slow", "brief": "b"})]},
+        {"content": "On it."},
+        {"tool_calls": [("shell", {"command": "sleep 30"})]},
+    ]
+    app, srv = make_app(tmp_path, script)
+    ordered_workers(app)
+
+    async def go():
+        await app.handle({"text": "slow task", "message_id": 1})
+        await asyncio.sleep(0.2)
+        await app.handle({"text": "/stop", "message_id": 2})
+
+    run(asyncio.wait_for(go(), timeout=60))
+    assert any("Stopped: slow" in b for k, b in app.tg.sent if k == "text")
+    assert app.store.tasks()[0]["status"] == "cancelled"
+    srv.stop()
+
+
+# ---------- guards ----------
+
+def test_remember_refuses_secrets(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("remember",
+                             {"kind": "note", "text": "api_key: sk-ABCDEFGHIJKLMNOP12"},
+                             ctx))
+    assert out.startswith("refused")
+    assert app.store.recall("sk-") == []
+    srv.stop()
+
+
+def test_path_jail(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("read_file", {"path": "../../etc/hostname"}, ctx))
+    assert out.startswith("error")
+    srv.stop()
+
+
+# ---------- delivery formatting ----------
+
+def test_first_line_trims():
+    long = ("Pick Obsidian. It is free and local. " + "More detail. " * 50)
+    line = _first_line(long)
+    assert line.startswith("Pick Obsidian.")
+    assert len(line) <= 300
+
+
+def test_clean_kills_em_dash():
+    assert _clean("a — b") == "a , b".replace(" , ", ", ")
+
+
+def test_pdf_builds(tmp_path):
+    from solus import docgen
+    out = docgen.build_pdf(
+        "Test Brief", "## Section\n- point one\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+        str(tmp_path / "t.pdf"), pick="Option A",
+        sources=["source one, 2026", "source two, 2026"])
+    import os
+    assert os.path.getsize(out) > 800
+
+
+def test_task_notes_roundtrip(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("t", "b")
+    app.store.note_add(tid, "use the free tier only")
+    app.store.note_add(tid, "and keep it short")
+    assert app.store.notes_take(tid) == ["use the free tier only",
+                                         "and keep it short"]
+    assert app.store.notes_take(tid) == []   # consumed once
+    srv.stop()
+
+
+def test_note_task_dispatch(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("t", "b")
+    import json as _json
+    call = {"function": {"name": "note_task",
+                         "arguments": _json.dumps({"task_id": tid,
+                                                   "note": "change direction"})}}
+    out = run(app._front_tool(call))
+    assert "passed" in out
+    assert app.store.notes_take(tid) == ["change direction"]
+    # finished tasks reject notes
+    app.store.task_finish(tid, "done", "x", [])
+    out = run(app._front_tool(call))
+    assert "not running" in out
+    srv.stop()
+
+
+# ---------- nod-port features ----------
+
+def test_risky_shell_gate_and_standing_rule(tmp_path):
+    from solus.agent import is_risky_shell, shell_action_key
+    assert is_risky_shell("git push origin main")
+    assert is_risky_shell("pip install numpy")
+    assert not is_risky_shell("ls -la")
+    app, srv = make_app(tmp_path, [])
+    # no rule -> gate would ask; grant standing rule -> no ask
+    key = shell_action_key("git push origin main")
+    assert not app.store.rule_allows(key)
+    app.store.rule_grant(key)
+    assert app.store.rule_allows(key)
+    assert key in app.store.rules()
+    srv.stop()
+
+
+def test_approval_flow(tmp_path):
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "On it."},
+        {"tool_calls": [("shell", {"command": "git push origin main"})]},
+        {"content": "pushed"},
+    ]
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        await app.handle({"text": "ship it", "message_id": 1})
+        # wait until the approval question is out (inline buttons)
+        for _ in range(400):
+            if any("Okay to run this" in b for k, b in app.tg.sent if k == "text"):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError(f"no approval ask: {app.tg.sent}")
+        tid = app.store.tasks()[0]["id"]
+        # owner taps the "Always" inline button
+        await app.handle({"callback_id": "cb1",
+                          "data": f"ap:{tid}:always", "message_id": 99})
+        for _ in range(400):
+            if app.store.tasks()[0]["status"] != "running":
+                break
+            await asyncio.sleep(0.05)
+        assert app.store.rule_allows("shell:git push origin main")
+
+    run(asyncio.wait_for(go(), timeout=60))
+    assert any(k == "edit" and "never asking again" in b
+               for k, b in app.tg.sent)
+    srv.stop()
+
+
+def test_schedule_parse_and_fire_skip(tmp_path):
+    from solus.agent import _parse_when
+    every, due, cron = _parse_when("in 10 minutes", "Asia/Calcutta")
+    assert every is None and due > 0 and cron is None
+    every, due, cron = _parse_when("every 6 hours", "x")
+    assert every == 21600 and cron is None
+    every, due, cron = _parse_when("daily 08:00", "x")
+    assert every == 86400 and due > 0 and cron is None
+    assert _parse_when("next tuesday maybe", "x") is None
+    srv = None
+
+
+def test_schedule_from_text_and_cancel(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    out = app.schedule_from_text("every 6 hours", "check the weather")
+    assert "scheduled #" in out and "every 360 min" in out
+    rows = app.store.schedules()
+    assert len(rows) == 1
+    assert app.store.schedule_cancel(rows[0]["id"])
+    assert app.store.schedules() == []
+    srv.stop()
+
+
+def test_skills(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    cat = tools.skill_catalog(ctx)
+    assert "research" in cat and "compare" in cat
+    out = run(tools.run_tool("skill_read", {"name": "research"}, ctx))
+    assert "sources" in out.lower()
+    out = run(tools.run_tool("skill_save",
+                             {"name": "nim-failover", "description": "d",
+                              "body": "steps: do x then y"}, ctx))
+    assert "saved" in out
+    cat = tools.skill_catalog(ctx)
+    assert "learned" in cat
+    out = run(tools.run_tool("skill_read", {"name": "nim-failover"}, ctx))
+    assert out.startswith(tools.UNTRUSTED_PRE)
+    # secrets refused
+    out = run(tools.run_tool("skill_save",
+                             {"name": "bad", "description": "d",
+                              "body": "api_key: sk-ABCDEFGHIJKLMNOP12"}, ctx))
+    assert "refused" in out
+    srv.stop()
+
+
+def test_worker_memory_is_tentative(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    ctx.is_worker = True
+    run(tools.run_tool("remember", {"kind": "note", "text": "likes dosa"}, ctx))
+    assert "tentative" in app.store.recall("dosa")[0]
+    srv.stop()
+
+
+def test_history_search(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.store.add_message("chat", "user", "my roll number is 7216")
+    hits = app.store.history_search("roll number")
+    assert hits and "7216" in hits[0]
+    srv.stop()
+
+
+def test_split_hard_wrap():
+    from solus.telegram import _split
+    chunks = _split("x" * 9000)
+    assert len(chunks) == 3 and all(len(c) <= 4000 for c in chunks)
+
+
+def test_offset_persisted(tmp_path):
+    from solus.telegram import Telegram
+    app, srv = make_app(tmp_path, [])
+    tg = Telegram("x", [1], app.store)
+    tg._offset = 55
+    tg._store.kv_set("tg_offset", "55")
+    tg2 = Telegram("x", [1], app.store)
+    assert tg2._offset == 55
+    srv.stop()
+
+
+
+def test_repeat_call_detection_and_delivery(tmp_path):
+    """Small model repeats the pdf call: second one is refused, task still
+    finishes and delivers."""
+    script = {      # routed by lane: no race between front and worker
+        "front": [
+            {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+            {"content": "On it."},
+        ],
+        "worker": [
+            {"tool_calls": [("pdf", {"title": "T", "body": "x",
+                                     "filename": "r.pdf"})]},
+            {"tool_calls": [("pdf", {"title": "T", "body": "x",
+                                     "filename": "r.pdf"})]},   # exact repeat
+            {"content": "Pick X. It is free and local."},
+        ],
+    }
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            await app.handle({"text": "do it", "message_id": 1})
+            for _ in range(400):
+                if any(k == "doc" for k, _ in app.tg.sent):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError(f"no delivery: {app.tg.sent}")
+        finally:
+            delivery.cancel()
+
+    run(asyncio.wait_for(go(), timeout=60))
+    assert app.store.tasks()[0]["status"] == "done"
+    # origin message gets a done reaction (mapped inside Telegram's set)
+    assert any(e in reacts.DONE + reacts.DONE_BIG for _, e in app.tg.reacts)
+    srv.stop()
+
+
+def test_step_exhaustion_still_delivers(tmp_path):
+    """Worker hits the step cap after producing a file: the file and a
+    human line are still delivered."""
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "On it."},
+        {"tool_calls": [("pdf", {"title": "T", "body": "x",
+                                 "filename": "r.pdf"})]},
+    ]
+    script += [{"tool_calls": [("shell", {"command": "true"})]}] * 2
+    script.append({"content": "Pick X. Here is the summary."})  # forced final
+    app, srv = make_app(tmp_path, script)
+    app.cfg.worker_max_steps = 3
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            await app.handle({"text": "do it", "message_id": 1})
+            for _ in range(400):
+                if any(k == "doc" for k, _ in app.tg.sent):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError(f"no delivery: {app.tg.sent}")
+        finally:
+            delivery.cancel()
+
+    run(asyncio.wait_for(go(), timeout=60))
+    kinds = [k for k, _ in app.tg.sent]
+    assert "doc" in kinds
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert any("Pick X" in t for t in texts)
+    assert app.store.tasks()[0]["status"] == "done"
+    srv.stop()
+
+
+# ---------- multi-agent ports ----------
+
+class StaticServer:
+    """Serves one mutable text page over HTTP."""
+
+    def __init__(self, body):
+        self.body = body
+
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(inner_self):
+                data = outer.body.encode()
+                inner_self.send_response(200)
+                inner_self.send_header("Content-Type", "text/plain")
+                inner_self.send_header("Content-Length", str(len(data)))
+                inner_self.end_headers()
+                inner_self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/page"
+
+    def stop(self):
+        self.httpd.shutdown()
+
+
+def test_watch_contains_fires_once(tmp_path):
+    page = StaticServer("status: sold out")
+    app, srv = make_app(tmp_path, [])
+    wid = app.store.watch_add(page.url, "contains", "in stock", 1800, 0)
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # not present yet: no alert, stays active
+    assert app.tg.sent == []
+    page.body = "status: in stock now"
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # fires, deactivates
+    assert any("in stock" in t for k, t in app.tg.sent if k == "text")
+    assert app.store.watch_list() == []
+    page.stop(); srv.stop()
+
+
+def test_watch_changed_dedup(tmp_path):
+    page = StaticServer("price 100")
+    app, srv = make_app(tmp_path, [])
+    app.store.watch_add(page.url, "changed", None, 1800, 0)
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # baseline
+    assert app.tg.sent == []
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # unchanged: silent
+    assert app.tg.sent == []
+    page.body = "price 80"
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # changed: one alert
+    assert len([t for k, t in app.tg.sent if "changed" in t]) == 1
+    w = app.store.watch_list()[0]
+    run(app._check_watch(w))          # same body again: no repeat
+    assert len([t for k, t in app.tg.sent if "changed" in t]) == 1
+    page.stop(); srv.stop()
+
+
+def test_boot_recovery_announces_interrupted(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("stuck task", "brief")
+    run(app._boot_recovery())
+    assert any("stuck task" in t and "cut off" in t
+               for k, t in app.tg.sent if k == "text")
+    assert all(t["status"] != "running" for t in app.store.tasks())
+    srv.stop()
+
+
+def test_tool_output_redacted(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool(
+        "shell", {"command": "echo api_key: nvapi-ABCDEFGHIJKLMNOP"}, ctx))
+    assert "nvapi-ABCDEFGHIJKLMNOP" not in out
+    assert "[redacted]" in out
+    srv.stop()
+
+
+def test_user_turn_keeps_the_main_model(tmp_path):
+    # AA: the cheap aux model is for internal calls; user-facing turns
+    # always go to the main model
+    srv = MockLLMServer([{"content": "hey"}])
+    import os
+    os.environ["K1"] = "test"
+    provs = [Provider(name="heavy", base_url=srv.url, api_key_env="K1",
+                      model="m-heavy"),
+             Provider(name="fast", base_url=srv.url, api_key_env="K1",
+                      model="m-fast", light=True)]
+    cfg = make_cfg(tmp_path, provs)
+    app = Solus(cfg, Store(cfg.data_dir), LLM(cfg), FakeTG())
+    # J: a trivial "hi" may go fast; a real question keeps the main model
+    run(app.handle({"text": "what is a good way to learn rust over the next month or so",
+                    "message_id": 1}))
+    assert srv.requests[0]["model"] == "m-heavy"
+    srv.stop()
+
+
+def test_internal_call_uses_the_aux_model(tmp_path):
+    srv = MockLLMServer([{"content": "ok"}])
+    import os
+    os.environ["K1"] = "test"
+    provs = [Provider(name="heavy", base_url=srv.url, api_key_env="K1",
+                      model="m-heavy"),
+             Provider(name="fast", base_url=srv.url, api_key_env="K1",
+                      model="m-fast", light=True)]
+    llm = LLM(make_cfg(tmp_path, provs))
+    run(llm.chat([{"role": "user", "content": "title this"}], light=True))
+    assert srv.requests[0]["model"] == "m-fast"
+    srv.stop()
+
+
+def test_heavy_request_skips_light(tmp_path):
+    srv = MockLLMServer([{"content": "on it"}])
+    import os
+    os.environ["K1"] = "test"
+    provs = [Provider(name="heavy", base_url=srv.url, api_key_env="K1",
+                      model="m-heavy"),
+             Provider(name="fast", base_url=srv.url, api_key_env="K1",
+                      model="m-fast", light=True)]
+    cfg = make_cfg(tmp_path, provs)
+    app = Solus(cfg, Store(cfg.data_dir), LLM(cfg), FakeTG())
+    run(app.handle({"text": "research standing desks", "message_id": 1}))
+    assert srv.requests[0]["model"] == "m-heavy"
+    srv.stop()
+
+
+def test_memory_update_injected(tmp_path):
+    app, srv = make_app(tmp_path, [
+        {"tool_calls": [("memory_update", {"new": "Cormac, 19, Pune. Prefers short answers."})]},
+        {"content": "saved"},
+    ])
+    run(app.handle({"text": "remember who i am", "message_id": 1}))
+    assert "Cormac, 19, Pune" in app.store.kv_get("core_memory", "")
+    msgs = app._front_messages("hello")
+    assert "Cormac, 19, Pune" in msgs[0]["content"]
+    srv.stop()
+
+
+def test_heartbeat_silent_and_speaking(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "SILENT"},
+                                   {"content": "Task 2 failed, want me to retry?"}])
+    app.cfg.heartbeat_minutes = 60
+    app._in_quiet_hours = lambda: False     # test must not depend on the hour
+    run(app._heartbeat_once())
+    assert app.tg.sent == []
+    run(app._heartbeat_once())
+    assert app.tg.sent == [("text", "Task 2 failed, want me to retry?")]
+    srv.stop()
+
+
+def test_wyd_command(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    run(app.handle({"text": "/wyd", "message_id": 1}))
+    assert app.tg.sent[-1] == ("text", "Idle, just chatting with you.")
+    srv.stop()
+
+
+def test_album_merges_into_one_turn(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "nice photos"}])
+    app.cfg.album_debounce = 0.05
+    async def go():
+        await app._route({"media_group_id": "g1", "photo_id": "a",
+                          "text": "", "message_id": 1})
+        await app._route({"media_group_id": "g1", "photo_id": "b",
+                          "text": "", "message_id": 2})
+        await asyncio.sleep(0.3)
+    run(go())
+    texts = [t for k, t in app.tg.sent if k == "text"]
+    assert texts == ["nice photos"]
+    assert len(srv.requests) == 1
+    assert "album of 2" in json.dumps(srv.requests[0])
+    srv.stop()
+
+
+def test_burst_texts_merge(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "got both"}])
+    app.cfg.burst_debounce = 0.05
+    async def go():
+        await app._route({"text": "first half", "message_id": 1})
+        await app._route({"text": "second half", "message_id": 2})
+        await asyncio.sleep(0.3)
+    run(go())
+    texts = [t for k, t in app.tg.sent if k == "text"]
+    assert texts == ["got both"]
+    assert len(srv.requests) == 1
+    body = json.dumps(srv.requests[0])
+    assert "first half" in body and "second half" in body
+    srv.stop()
+
+
+def test_old_db_migrates(tmp_path):
+    """A v0.1 database (memory without status) upgrades without breaking."""
+    import sqlite3
+    db_path = os.path.join(str(tmp_path), "solus.db")
+    os.makedirs(os.path.join(str(tmp_path), "out"), exist_ok=True)
+    old = sqlite3.connect(db_path)
+    old.executescript("""
+    CREATE TABLE memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      text TEXT NOT NULL,
+      ts REAL NOT NULL
+    );
+    INSERT INTO memory (kind, text, ts) VALUES ('fact', 'old fact', 1.0);
+    """)
+    old.commit(); old.close()
+    store = Store(str(tmp_path))   # must not raise
+    store.remember("fact", "new fact")
+    hits = store.recall("fact")
+    assert any("old fact" in h for h in hits)
+    assert any("new fact" in h for h in hits)
+
+
+def test_drifty_loop_capped_and_delivers(tmp_path):
+    """Model builds the PDF, then drifts: same tool, different args forever.
+    The per-tool cap + forced final must still deliver the file."""
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "On it."},
+        {"tool_calls": [("pdf", {"title": "T", "body": "b",
+                                 "filename": "r.pdf"})]},
+    ]
+    for i in range(7):
+        script.append({"tool_calls": [("web_search", {"query": f"q{i}"})]})
+    script.append({"content": "Pick X. Summary here."})
+    app, srv = make_app(tmp_path, script)
+    app.cfg.worker_max_steps = 8
+    # the drifty-loop mechanics, not live search latency, are under test
+    from solus import tools as _tools
+    _tools._IMPLS["web_search"] = lambda a, c, ap: "no results"
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            await app.handle({"text": "compare for me", "message_id": 1})
+            for _ in range(400):
+                if any(k == "doc" for k, _ in app.tg.sent):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError(f"no delivery: {app.tg.sent}")
+        finally:
+            delivery.cancel()
+
+    run(asyncio.wait_for(go(), timeout=60))
+    kinds = [k for k, _ in app.tg.sent]
+    assert "doc" in kinds
+    assert app.store.tasks()[0]["status"] == "done"
+    # the per-tool cap fired: the model was told to stop and report
+    calls = [json.dumps(r) for r in srv.requests]
+    assert any("enough material" in c for c in calls)
+    srv.stop()
+
+
+# ---------- never a silent turn ----------
+
+def test_empty_completion_fails_over(tmp_path):
+    """A 200 with empty content must not silence the turn: next provider."""
+    app, srv = make_app(tmp_path, [{"content": ""}, {"content": "hey there"}],
+                        two_providers=True)
+    run(app.handle({"text": "hi", "message_id": 1}))
+    assert ("text", "hey there") in app.tg.sent
+    srv.stop()
+
+
+def test_empty_everywhere_still_answers(tmp_path):
+    """Every provider empty: the owner still gets a line, never silence."""
+    app, srv = make_app(tmp_path, [{"content": ""}])
+    run(app.handle({"text": "hi", "message_id": 1}))
+    assert any(k == "text" and b for k, b in app.tg.sent)
+    srv.stop()
+
+
+def test_e2e_route_burst_delivers_reply(tmp_path):
+    """Through _route (burst merge path), a message must produce a reply."""
+    app, srv = make_app(tmp_path, [{"content": "hello!"}])
+    app.cfg.burst_debounce = 0.05
+
+    async def go():
+        await app._route({"text": "hi", "message_id": 1})
+        for _ in range(400):
+            if any(k == "text" for k, _ in app.tg.sent):
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError("silent turn through _route")
+
+    run(asyncio.wait_for(go(), timeout=60))
+    srv.stop()
+
+
+def test_turn_timeout_speaks(tmp_path):
+    """A hung model turn is dropped with a message, not silent forever."""
+
+    class HangingServer(MockLLMServer):
+        pass
+
+    import socket
+    # provider pointing at a socket that accepts and never answers
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(1)
+    port = lsock.getsockname()[1]
+    import os
+    os.environ["K1"] = "test"
+    prov = Provider(name="hang", base_url=f"http://127.0.0.1:{port}/v1",
+                    api_key_env="K1", model="m1", timeout=300)
+    cfg = make_cfg(tmp_path, [prov])
+    cfg.front_timeout = 1
+    app = Solus(cfg, Store(cfg.data_dir), LLM(cfg), FakeTG())
+    run(app.handle({"text": "hi", "message_id": 1}))
+    assert any("too long" in b for k, b in app.tg.sent if k == "text")
+    lsock.close()
+
+
+def test_decorations_never_block_replies(tmp_path):
+    """If reactions/typing hang or raise, the reply still arrives."""
+    app, srv = make_app(tmp_path, [{"content": "still here"}])
+
+    async def bad_react(*a, **k):
+        raise RuntimeError("reaction api down")
+
+    async def slow_typing():
+        await asyncio.sleep(30)
+
+    app.tg.react = bad_react
+    app.tg.typing = slow_typing
+    run(asyncio.wait_for(
+        app.handle({"text": "hi", "message_id": 1}), timeout=60))
+    assert ("text", "still here") in app.tg.sent
+    srv.stop()
+
+
+# ---------- feature batch: docread, natural reminders, last-served ----------
+
+def test_docread_txt_and_docx(tmp_path):
+    import zipfile
+    p = os.path.join(str(tmp_path), "note.txt")
+    open(p, "w").write("hello world")
+    assert tools_docread_text(p) == "hello world"
+    d = os.path.join(str(tmp_path), "doc.docx")
+    with zipfile.ZipFile(d, "w") as z:
+        z.writestr("word/document.xml",
+                   "<w:p><w:r><w:t>alpha</w:t></w:r></w:p>"
+                   "<w:p><w:r><w:t>beta</w:t></w:r></w:p>")
+    assert tools_docread_text(d) == "alpha\nbeta"
+
+
+def tools_docread_text(path):
+    from solus import docread
+    return docread.extract_text(path)
+
+
+def test_docread_pdf(tmp_path):
+    from solus import docgen, docread
+    pytest.importorskip("pypdf")
+    p = os.path.join(str(tmp_path), "r.pdf")
+    docgen.build_pdf("Test Title", "## Section\n- point one\n- point two", p)
+    text = docread.extract_text(p)
+    assert "point one" in text
+
+
+def test_attachment_text_enters_turn(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "got the file"}])
+
+    class TG(FakeTG):
+        async def file_bytes(self, fid):
+            return b"invoice total: 42"
+
+    app.tg = TG()
+    run(app.handle({"text": "what is this?", "message_id": 1,
+                    "document_file_id": "f1", "document_name": "inv.txt"}))
+    body = json.dumps(srv.requests[0])
+    assert "invoice total: 42" in body
+    srv.stop()
+
+
+def test_natural_reminders(tmp_path):
+    from solus.agent import _parse_when
+    every, due, _cron = _parse_when("in 2 hours", "UTC")
+    assert every is None and due > time.time() + 7000
+    every, due, _cron = _parse_when("tomorrow 9am", "UTC")
+    assert every is None and 3600 < due - time.time() <= 130000
+    assert time.localtime(due).tm_hour == 9
+    every, due, _cron = _parse_when("18:30", "UTC")
+    assert every is None and due > time.time()
+
+
+def test_last_served_shown(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "hi"}])
+    run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    assert any("p1" in l for l in app.llm.status_lines())
+    srv.stop()
+
+
+# ---------- meaning-based reactions ----------
+
+def test_thanks_gets_reaction_only(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    run(app.handle({"text": "thanks!", "message_id": 5}))
+    assert app.tg.reacts == [(5, "❤")]
+    assert not any(k == "text" for k, _ in app.tg.sent)
+    assert srv.requests == []          # no model call burned
+    srv.stop()
+
+
+def test_plain_no_gets_no_reaction(tmp_path):
+    """Owner: Solus does not 👎 a plain no; just the reply."""
+    app, srv = make_app(tmp_path, [{"content": "ok"}])
+    run(app.handle({"text": "no", "message_id": 7}))
+    assert not any(m == 7 for m, _e in app.tg.reacts)
+    srv.stop()
+
+
+def test_reactions_follow_table_on_repeat(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "nice"}, {"content": "nice"}])
+    run(app.handle({"text": "it works!", "message_id": 8}))
+    run(app.handle({"text": "fixed it, works now", "message_id": 9}))
+    emojis = [e for _mid, e in app.tg.reacts]
+    assert emojis == ["🎉", "🎉"]       # the owner's table is single-emoji
+    srv.stop()
+
+
+def test_steering_gets_thumbs_up(tmp_path):
+    """note_task on a running task reacts 👌 on the owner's message."""
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("t", "b")   # fresh tasks are 'running'
+    app._current_msg_id = 11
+    out = run(app._front_tool({"function": {
+        "name": "note_task",
+        "arguments": json.dumps({"task_id": tid, "note": "make it blue"})}}))
+    assert "note passed" in out
+    assert any(mid == 11 and e == "👍" for mid, e in app.tg.reacts)
+    srv.stop()
+
+
+def test_clarifying_reply_gets_thinking(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "Which city do you mean?"}])
+    run(app.handle({"text": "book it", "message_id": 12}))
+    assert any(mid == 12 and e == "🤔" for mid, e in app.tg.reacts)
+    srv.stop()
+
+
+def test_specific_ack_survives_delegate(tmp_path):
+    """A one-line ack that adds real info is kept; only filler is dropped."""
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "One catch: only the 128GB model is in stock."},
+        {"content": "worker report"},
+    ]
+    app, srv = make_app(tmp_path, script)
+    ordered_workers(app)
+    run(app.handle({"text": "order me the thing", "message_id": 1}))
+    assert ("text", "One catch: only the 128GB model is in stock.") in app.tg.sent
+    srv.stop()
+
+
+def test_generic_ack_suppressed_after_delegate(tmp_path):
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "On it, back in a few minutes."},
+        {"content": "worker report"},
+    ]
+    app, srv = make_app(tmp_path, script)
+    ordered_workers(app)
+    run(app.handle({"text": "do the thing", "message_id": 1}))
+    assert not any(k == "text" for k, _ in app.tg.sent)
+    srv.stop()
+
+
+def test_pdf_renders_bold_not_markers(tmp_path):
+    from solus import docgen, docread
+    pytest.importorskip("pypdf")
+    p = os.path.join(str(tmp_path), "b.pdf")
+    docgen.build_pdf("T", "- **Vaultwarden**: lightweight\n- plain", p)
+    text = docread.extract_text(p)
+    assert "**" not in text
+    assert "Vaultwarden" in text
+
+
+def test_pdf_sources_get_access_date(tmp_path):
+    from solus import docgen, docread
+    pytest.importorskip("pypdf")
+    p = os.path.join(str(tmp_path), "s.pdf")
+    docgen.build_pdf("T", "body", p,
+                     sources=["https://example.com/pricing"])
+    text = docread.extract_text(p)
+    assert "accessed" in text and "https://example.com/pricing" in text
+
+
+def test_pdf_heading_not_orphaned(tmp_path):
+    from solus import docgen
+    pytest.importorskip("pypdf")
+    from solus import docread
+    # filler pushes ## Late Section near the page end
+    filler = "\n".join(f"- filler line {i} with some text to fill the page"
+                       for i in range(45))
+    p = os.path.join(str(tmp_path), "o.pdf")
+    docgen.build_pdf("T", filler + "\n\n## Late Section\n- content", p)
+    from pypdf import PdfReader
+    r = PdfReader(p)
+    last_page = r.pages[-1].extract_text()
+    # the heading must sit on the same page as its content
+    assert "Late Section" in last_page and "content" in last_page
+
+
+# ---------- port batch: redact, audit, archive, retry ----------
+
+def test_redact_scrubs_secrets():
+    from solus.redact import redact
+    assert "nvapi-" not in redact("NVIDIA_API_KEY=nvapi-AbCdEfGh123456789xYz")
+    assert "[redacted]" in redact("password = hunter2hunter2")
+    assert "Bearer [redacted]" in redact("Authorization: Bearer abc0123456789")
+    assert "[redacted]" in redact(
+        "token 123456789:AAHfGf8k2nVbN0xYz1234567890abcdefgh")
+    assert redact("see /admin for vaultwarden") == "see /admin for vaultwarden"
+
+
+def test_llm_retries_transient_500(tmp_path):
+    """One same-provider retry on a 5xx blip before cooldown/failover."""
+    app, srv = make_app(tmp_path, [{"status": 500}, {"content": "recovered"}])
+    msg = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    assert msg["content"] == "recovered"
+    assert len(srv.requests) == 2
+    assert "p1" not in app.llm._down_until
+    srv.stop()
+
+
+def test_audit_trail(tmp_path):
+    from solus.store import Store
+    st = Store(str(tmp_path))
+    st.audit_add("front", "web_search", '{"q":"x"}', True)
+    st.audit_add("worker#3", "shell", "rm -rf out", False)
+    rows = st.audit_list(5)
+    assert len(rows) == 2
+    assert rows[0]["action"] == "shell" and rows[0]["ok"] == 0
+    assert rows[1]["actor"] == "front"
+
+
+def test_session_archive_survives_new(tmp_path):
+    """/new must not lose the conversation: archive keeps it searchable."""
+    from solus.store import Store
+    st = Store(str(tmp_path))
+    st.add_message("chat", "user", "compare bitwarden and vaultwarden please")
+    st.add_message("chat", "assistant", "vaultwarden, it keeps your keys")
+    assert st.archive_session("chat") == 2
+    st.clear_session("chat")
+    assert st.history("chat", 10) == []
+    hits = st.history_search("bitwarden vaultwarden")
+    assert hits and "vaultwarden" in hits[0]
+
+
+def test_new_is_a_boundary_marker_not_a_reset(tmp_path):
+    """/new keeps the whole thread; it only drops a divider row."""
+    app, srv = make_app(tmp_path, [])
+    app.store.add_message("chat", "user", "compare bitwarden and vaultwarden")
+    app.store.add_message("chat", "assistant", "vaultwarden")
+    run(app._command("/new", {"message_id": 1}))
+    assert len(app.store.history("chat", 10)) == 2
+    assert any("same chat" in b for k, b in app.tg.sent if k == "text")
+    srv.stop()
+
+
+def test_watch_action_starts_task(tmp_path):
+    """A watch with an attached action delegates that task when it fires."""
+    page = StaticServer("status: sold out")
+    app, srv = make_app(tmp_path, [{"content": "done"}])
+    app.store.watch_add(page.url, "contains", "in stock", 1800, 0,
+                        action="compare the new price at other shops")
+    page.body = "status: in stock now"
+    w = app.store.watch_list()[0]
+
+    async def go():
+        await app._check_watch(w)
+        tasks = app.store.tasks()
+        assert tasks and "compare the new price" in tasks[0]["title"]
+        await app.stop_all()
+    run(go())
+    assert any("in stock" in t for k, t in app.tg.sent if k == "text")
+    assert app.store.audit_list(1)[0]["actor"] == "watch"
+    page.stop(); srv.stop()
+
+
+# ---------- smoke-fix batch ----------
+
+def test_outgoing_text_strips_markdown():
+    from solus.telegram import _plain
+    assert _plain("**Report: Restic vs Borg**") == "Report: Restic vs Borg"
+    assert _plain("## Heading\nsome `code` here") == "Heading\nsome code here"
+    assert _plain("plain text") == "plain text"
+
+
+def test_pdf_filename_no_double_ext(tmp_path):
+    from solus import tools
+    from solus.store import Store
+    cfg = make_cfg(tmp_path, [])
+    ctx = tools.ToolContext(cfg, Store(cfg.data_dir))
+    out = tools._pdf({"title": "Backup tools", "body": "x",
+                      "filename": "restic_vs_borg_comparison.txt",
+                      "pick": "restic - simpler"}, ctx, None)
+    assert "restic_vs_borg_comparison.pdf" in out
+    assert ".txt.pdf" not in out
+
+
+def test_pdf_comparison_requires_one_pick(tmp_path):
+    from solus import tools
+    from solus.store import Store
+    cfg = make_cfg(tmp_path, [])
+    cfg.require_search = False
+    ctx = tools.ToolContext(cfg, Store(cfg.data_dir))
+    out = tools._pdf({"title": "Restic vs Borg", "body": "x",
+                      "filename": "cmp"}, ctx, None)
+    assert out.startswith("built")      # pick is auto-filled now
+    out = tools._pdf({"title": "Restic vs Borg", "body": "x",
+                      "filename": "cmp", "pick": "restic - simpler"},
+                     ctx, None)
+    assert out.startswith("built")
+
+
+def test_thanks_reaction_leaves_no_placeholder(tmp_path):
+    """A bare thanks reacts with no text and no history placeholder."""
+    app, srv = make_app(tmp_path, [{"content": "next answer"}])
+    run(app.handle({"text": "thanks", "message_id": 3}))
+    assert app.tg.reacts and app.tg.reacts[0][1] in ("\u2764", "\U0001f64f")
+    assert app.tg.sent == []
+    msgs = app._front_messages("next question")
+    assert not any("(reacted" in str(m["content"]) for m in msgs)
+    run(app.handle({"text": "next question", "message_id": 4}))
+    assert ("text", "next answer") in app.tg.sent
+    srv.stop()
+
+
+def test_correction_gets_steering_reaction(tmp_path):
+    """'actually I meant X' is steering: thumbs up, work continues."""
+    app, srv = make_app(tmp_path, [{"content": "redoing it for Syncthing only"}])
+    run(app.handle({"text": "actually I meant Syncthing only",
+                    "message_id": 7}))
+    assert app.tg.reacts[0] == (7, "\U0001fae1")  # 🫡 accepted order
+    srv.stop()
+
+
+def test_conversation_never_ended_by_bot():
+    """The 'lol dead' -> 'Talk later.' failure: prompt must forbid it."""
+    from solus import prompts
+    assert "talk later" in prompts.FRONT
+    assert "goodbye" in prompts.FRONT
+
+
+def test_worker_follow_up_schedules(tmp_path):
+    """A worker can schedule its own wake-style follow-up (with the
+    owner's approval, since it fires unattended)."""
+    from solus import tools
+    app, srv = make_app(tmp_path, [])
+    asked = []
+
+    async def ask(cmd, action_key=""):
+        asked.append((None, cmd))
+        return True
+    app._ask_request = ask
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("follow_up",
+                             {"when": "in 30 minutes",
+                              "text": "check the deploy status and report"},
+                             ctx, app=app))
+    assert "scheduled" in out
+    rows = app.store.schedules_all()
+    assert len(rows) == 1 and "deploy status" in rows[0]["text"]
+    assert rows[0]["creator"] == "model" and rows[0]["full_tools"] == 0
+    assert len(asked) == 1 and "deploy status" in asked[0][1]
+    srv.stop()
+
+
+def test_repeat_tasks_prompt_skill_save(tmp_path):
+    """Third similar task: the worker prompt asks for a saved procedure."""
+    app, srv = make_app(tmp_path, [{"content": "done"}])
+    for t in ("Restic vs duplicity speed", "Restic vs duplicity cost"):
+        tid = app.store.task_create(t, "b")
+        app.store.task_finish(tid, "done", "r", [])
+
+    async def go():
+        tid = await app.delegate("compare restic and duplicity", "compare")
+        await app.workers[tid]
+    run(go())
+    system = srv.requests[0]["messages"][0]["content"]
+    assert "2 similar tasks" in system and "skill_save" in system
+    srv.stop()
+
+
+# ---------- expanded reaction set ----------
+
+def test_all_reaction_emojis_telegram_allowed():
+    """Every emoji Solus can send as a reaction is in Telegram's
+    setMessageReaction allow-list (73 from Bot API 9.x plus ✍️, accepted
+    in the Dec 2026 live probe)."""
+    assert len(reacts.ALLOWED) == 74
+    used = [e for _n, _p, g in reacts.RULES for e in g]
+    used += reacts.SEEN + reacts.WRITING + reacts.STEERING + reacts.ACCEPTED
+    used += reacts.UNCLEAR + reacts.DONE + reacts.DONE_BIG + reacts.FAILED
+    used += reacts.STOPPED + reacts.QUEUED
+    bad = [e for e in used if e not in reacts.ALLOWED]
+    assert not bad, f"not in Telegram's allowed set: {bad}"
+
+
+def test_invented_content_groups_are_dropped():
+    """Owner: no invented content groups - only his real reaction table."""
+    group = reacts.classify("rip, it died again")
+    assert group is None
+    assert reacts.classify("ramen for dinner?") is None
+    assert reacts.classify("my flight is on friday") is None
+
+
+def test_requested_emoji_have_allowed_mappings():
+    """The owner's table, each emoji probed live on the bot chat."""
+    for text, group in [
+            ("thanks a lot", ["❤"]),
+            ("yes", ["👍"]),
+            ("ok", ["👌"]),
+            ("it works, we did it", ["🎉"]),
+            ("hmm, wonder why", ["🤔"]),
+    ]:
+        got = reacts.classify(text)
+        assert got == group, f"{text!r}: got {got}"
+        assert all(e in reacts.ALLOWED for e in got)
+    # rejected by the live probe, never used anywhere
+    rejected = "✅ 🔎 🔍 😩 🧪 🔬 🎨 📖 📚 📦 🔄 🛠️ 🚀 🧠 📄 💪 🎬 📝 🙌".split()
+    used = [e for _n, _p, g in reacts.RULES for e in g]
+    used += reacts.SEEN + reacts.WRITING + reacts.STEERING + reacts.ACCEPTED
+    used += reacts.UNCLEAR + reacts.DONE + reacts.DONE_BIG + reacts.FAILED
+    used += reacts.STOPPED + reacts.QUEUED
+    assert not [e for e in rejected if e in used]
+    # probed-accepted table
+    assert reacts.SEEN == ["👀"]
+    assert reacts.WRITING == ["✍️"]
+    assert reacts.STEERING == ["👍"]
+    assert reacts.ACCEPTED == ["🫡"]
+    assert reacts.UNCLEAR == ["🤔", "🤷"]
+    assert reacts.DONE == ["💯"]
+    assert reacts.DONE_BIG == ["🎉"]
+    assert reacts.FAILED == ["😢"]
+    assert reacts.STOPPED == ["😐"]
+
+
+def test_reaction_pick_follows_the_table():
+    """Single-emoji groups follow the owner's table exactly."""
+    assert reacts.pick(reacts.classify("it works, we did it"), []) == "🎉"
+    assert reacts.pick(reacts.classify("thanks"), []) == "❤"
+
+
+def test_delivery_reaction_is_allowed(tmp_path):
+    """Completion reaction on the origin message comes from the DONE group."""
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": ""},
+        {"content": "finished it"},
+    ]
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            await app.handle({"text": "quick task", "message_id": 9})
+            for _ in range(400):
+                if any(e in reacts.DONE for m, e in app.tg.reacts if m == 9):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError("no done reaction on origin")
+        finally:
+            delivery.cancel()
+    run(asyncio.wait_for(go(), timeout=60))
+    srv.stop()
+
+
+def test_long_task_gets_one_progress_line(tmp_path):
+    """A task still running after progress_after gets one short line."""
+    async def slow(self, task_id, title, brief, **k):
+        await asyncio.sleep(5)
+    app, srv = make_app(tmp_path, [])
+    app.progress_after = 0.05
+    orig = Solus._worker_run
+    Solus._worker_run = slow
+    try:
+        async def go():
+            await app.delegate("slow task", "brief")
+            for _ in range(400):
+                if any("Still on it" in b for k, b in app.tg.sent if k == "text"):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError("no progress line")
+        run(asyncio.wait_for(go(), timeout=30))
+    finally:
+        Solus._worker_run = orig
+    assert len([1 for k, b in app.tg.sent if "Still on it" in b]) == 1
+    srv.stop()
+
+
+def test_tasks_command_shows_elapsed(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("running thing", "b")
+    app.store.db.execute("UPDATE tasks SET created=? WHERE id=?",
+                         (time.time() - 180, tid))
+    app.store.db.commit()
+    run(app._command("/tasks", {"message_id": 1}))
+    assert any("3m" in b for k, b in app.tg.sent if k == "text")
+    srv.stop()
+
+
+def test_memory_dedup(tmp_path):
+    from solus.store import Store
+    st = Store(str(tmp_path))
+    st.remember("pref", "Likes aisle seats")
+    st.remember("pref", "likes aisle seats")
+    assert len(st.memory_dump(10)) == 1
+
+
+def test_no_two_meanings_share_a_primary_emoji():
+    """Every distinct meaning owns its primary emoji (RULES groups fully
+    disjoint). Aliases of one meaning share by design: 'yes' and STEERING
+    are both 👍 (owner: thumbs-up = steering absorbed / settled yes,
+    and ONLY that). Done is 💯 (✅ is not in Telegram's reaction set),
+    a big finish is 🎉."""
+    groups = {n: g for n, _p, g in reacts.RULES}
+    groups.update(SEEN=reacts.SEEN, WRITING=reacts.WRITING,
+                  STEERING=reacts.STEERING, ACCEPTED=reacts.ACCEPTED,
+                  UNCLEAR=reacts.UNCLEAR, DONE=reacts.DONE,
+                  DONE_BIG=reacts.DONE_BIG,
+                  FAILED=reacts.FAILED, STOPPED=reacts.STOPPED,
+                  QUEUED=reacts.QUEUED)
+    alias = {"yes", "STEERING",       # one meaning by owner decision
+             "win", "DONE_BIG",       # 🎉 = celebration, both
+             "ponder", "UNCLEAR"}     # 🤔 = thinking/unclear, both
+    seen_primary = {}
+    for name, g in groups.items():
+        if name in alias:
+            continue
+        assert g[0] not in seen_primary, \
+            f"{g[0]} shared by {seen_primary.get(g[0])} and {name}"
+        seen_primary[g[0]] = name
+    owner = {}
+    for name, _pat, g in reacts.RULES:
+        for e in g:
+            assert e not in owner, f"{e} shared by {owner.get(e)} and {name}"
+            owner[e] = name
+    assert reacts.DONE == ["💯"]
+    assert reacts.DONE_BIG == ["🎉"]
+    assert reacts.STEERING == ["👍"]
+    assert "👍" not in reacts.DONE and "👍" not in reacts.DONE_BIG
+
+
+def test_forget_removes_facts(tmp_path):
+    from solus.store import Store
+    st = Store(str(tmp_path))
+    st.remember("pref", "Lives in Pune near FC Road")
+    st.remember("pref", "Likes aisle seats")
+    assert st.forget("Pune FC Road") == 1
+    assert not st.recall("Pune")
+    assert st.recall("aisle")
+
+
+def test_forget_tool_via_front(tmp_path):
+    from solus import tools
+    app, srv = make_app(tmp_path, [])
+    app.store.remember("pref", "Old address in Delhi")
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("forget", {"query": "Delhi"}, ctx, app=app))
+    assert "forgot 1" in out and not app.store.recall("Delhi")
+    srv.stop()
+
+
+def test_heartbeat_holds_in_quiet_hours(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "all quiet"}])
+    app.cfg.heartbeat_minutes = 1
+    now = app._local_now().hour           # the zone the code itself uses
+    app.cfg.quiet_start, app.cfg.quiet_end = now, (now + 1) % 24
+    if app.cfg.quiet_start > app.cfg.quiet_end:
+        app.cfg.quiet_start, app.cfg.quiet_end = 0, 24
+    run(app._heartbeat_once())
+    assert srv.requests == [] and app.tg.sent == []
+    srv.stop()
+
+
+def test_eyes_only_when_work_starts(tmp_path):
+    """👀 means 'new work started': a quick question gets 👌 instead
+    (👍 stays reserved for steering / a settled yes)."""
+    app, srv = make_app(tmp_path, [{"content": "Pune."}])
+    run(app.handle({"text": "where do I live?", "message_id": 1}))
+    assert app.tg.reacts == [(1, "👌")]
+    srv.stop()
+
+
+def test_eyes_on_delegation_not_arrival(tmp_path):
+    """A delegated request gets 👀 exactly once, when the task starts."""
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": ""},
+        {"content": "worker report"},
+    ]
+    app, srv = make_app(tmp_path, script)
+
+    async def go():
+        await app.handle({"text": "compare restic and borg", "message_id": 5})
+        for _ in range(400):
+            if app.workers.get(1) and app.workers[1].done():
+                return
+            await asyncio.sleep(0.05)
+    run(asyncio.wait_for(go(), timeout=60))
+    eyes = [e for _m, e in app.tg.reacts if e == "👀"]
+    assert eyes == ["👀"]
+    srv.stop()
+
+
+def test_emoji_never_sent_as_reply_text(tmp_path):
+    """The cause of '👀 in chat': an emoji-only ack passed the filler filter.
+    Now stripped; after a delegation an emoji ack sends nothing."""
+    from solus.agent import _strip_edge_emoji, _is_generic_ack
+    assert _strip_edge_emoji("👀") == ""
+    assert _strip_edge_emoji("👀 Sure, one sec ✅") == "Sure, one sec"
+    assert _strip_edge_emoji("Pick Bitwarden. It is free.") == \
+        "Pick Bitwarden. It is free."
+    assert _is_generic_ack("👀")
+
+    script = [
+        {"tool_calls": [("delegate_task", {"title": "t", "brief": "b"})]},
+        {"content": "👀"},              # model acks with the emoji as TEXT
+        {"content": "worker report"},
+    ]
+    app, srv = make_app(tmp_path, script)
+    ordered_workers(app)
+
+    async def go():
+        delivery = asyncio.create_task(app._delivery_loop())
+        try:
+            # not a research brief: T's thickness check must not engage
+            await app.handle({"text": "handle this", "message_id": 2})
+            for _ in range(400):
+                if any(k == "text" and "report" in b for k, b in app.tg.sent):
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError("no delivery")
+        finally:
+            delivery.cancel()
+    run(asyncio.wait_for(go(), timeout=60))
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert not any("👀" in t for t in texts)
+    # no placeholder in history either
+    msgs = app._front_messages("hi")
+    assert not any("(ack" in str(m["content"]) for m in msgs)
+    srv.stop()
+
+
+def test_correction_steers_single_running_task(tmp_path):
+    """'Kopia not Borg' mid-task: the judge confirms relatedness, the note
+    goes into the running task, no new task, steering reaction only."""
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("backup comparison", "compare restic and borg")
+
+    async def yes(text, task):
+        return True
+
+    app._is_steer = yes
+    run(app.handle({"text": "actually Kopia not Borg", "message_id": 8}))
+    assert len(app.store.tasks()) == 1           # no second task
+    assert app.store.notes_take(tid) == ["actually Kopia not Borg"]
+    assert app.tg.reacts == [(8, "👍")]
+    assert not any(k == "text" for k, _ in app.tg.sent)
+    srv.stop()
+
+
+def test_reminder_completion_reacts_done(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app._current_msg_id = 42
+    from solus import tools
+    ctx = tools.ToolContext(app.cfg, app.store)
+    run(tools.run_tool("set_reminder", {"minutes": 1, "text": "call Ravi"},
+                       ctx, app=app))
+    r = app.store.reminders_due(time.time() + 120)[0]
+    assert r["msg_id"] == 42
+    app.store.reminder_fire(r["id"])
+    srv.stop()
+
+
+def test_pdf_rejects_multi_choose_branches(tmp_path):
+    from solus import tools
+    from solus.store import Store
+    cfg = make_cfg(tmp_path, [])
+    ctx = tools.ToolContext(cfg, Store(cfg.data_dir))
+    ctx.rec_asked = True
+    out = tools._pdf({"title": "Borg guide",
+                      "body": "Choose Borg for servers. Choose Kopia for laptops.",
+                      "filename": "g"}, ctx, None)
+    assert out.startswith("error") and "ONE winner" in out
+
+
+# ---------- burst debounce / message holding ----------
+
+def test_burst_second_message_not_held(tmp_path):
+    # a message during a slow turn must flush on its own timer, never wait
+    # for a third message (the "dropped correction" bug)
+    app, srv = make_app(tmp_path, [])
+    app.cfg.burst_debounce = 0.05
+    handled = []
+
+    async def fake_handle(item):
+        handled.append(item["text"])
+        await asyncio.sleep(0.3)   # slow turn in progress
+
+    async def main():
+        app.handle = fake_handle
+        await app._route({"text": "one", "message_id": 1})
+        await asyncio.sleep(0.15)          # first flush fired, turn busy
+        await app._route({"text": "two", "message_id": 2})
+        await asyncio.sleep(0.5)
+        return handled
+
+    got = run(main())
+    srv.stop()
+    assert got == ["one", "two"]           # separate turns, nothing merged
+
+
+def test_burst_rapid_texts_still_merge(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.cfg.burst_debounce = 0.05
+    handled = []
+
+    async def fake_handle(item):
+        handled.append(item["text"])
+
+    async def main():
+        app.handle = fake_handle
+        await app._route({"text": "one", "message_id": 1})
+        await app._route({"text": "two", "message_id": 2})
+        await asyncio.sleep(0.2)
+        return handled
+
+    got = run(main())
+    srv.stop()
+    assert got == ["one\ntwo"]
+
+
+# ---------- steering a running task ----------
+
+def test_steer_add_note(tmp_path):
+    app, srv = make_app(tmp_path, [])
+
+    async def yes(text, task):
+        return True
+
+    app._is_steer = yes
+    tid = app.store.task_create("PDF comparing Restic and Borg", "brief")
+    run(app.handle({"text": "also include a pricing section",
+                    "message_id": 7}))
+    srv.stop()
+    assert app.store.notes_take(tid) == ["also include a pricing section"]
+    assert (7, "\U0001f44d") in app.tg.reacts   # 👍 steering absorbed
+    assert app.tg.sent == []                     # no text bubble
+
+
+def test_steer_change_correction(tmp_path):
+    app, srv = make_app(tmp_path, [])
+
+    async def yes(text, task):
+        return True
+
+    app._is_steer = yes
+    tid = app.store.task_create("PDF comparing Restic and Borg", "brief")
+    run(app.handle({"text": "sorry, I meant Kopia not Borg",
+                    "message_id": 8}))
+    srv.stop()
+    assert app.store.notes_take(tid) == ["sorry, I meant Kopia not Borg"]
+    assert (8, "\U0001f44d") in app.tg.reacts   # 👍 steering absorbed
+    # exactly one task, never a parallel second one
+    assert len(app.store.tasks()) == 1
+
+
+def test_steer_llm_judged_related(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("PDF comparing Restic and Borg", "brief")
+
+    async def yes(text, task):
+        return True
+
+    app._is_steer = yes
+    run(app.handle({"text": "put the table before the summary",
+                    "message_id": 9}))
+    srv.stop()
+    assert app.store.notes_take(tid) == ["put the table before the summary"]
+    assert (9, "\U0001f44d") in app.tg.reacts
+
+
+def test_steer_restart_when_worker_not_started(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("PDF comparing Restic and Borg", "make it")
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    async def main():
+        app.workers[tid] = asyncio.create_task(hang())
+        app._task_msg[tid] = 42
+
+        async def yes(text, task):
+            return True
+
+        app._is_steer = yes
+        await app.handle({"text": "actually I meant Kopia not Borg",
+                          "message_id": 10})
+        # let the restarted worker's delegated task get created then cancel it
+        await asyncio.sleep(0.05)
+        for w in app.workers.values():
+            w.cancel()
+        await asyncio.sleep(0.01)
+
+    run(main())
+    srv.stop()
+    rows = app.store.tasks()
+    old = [r for r in rows if r["id"] == tid][0]
+    new = [r for r in rows if r["id"] != tid][0]
+    assert old["status"] == "cancelled"
+    assert new["status"] in ("running", "done", "failed")  # worker may finish fast
+    full = app.store.task_get(new["id"])
+    assert "Kopia not Borg" in full["brief"] and "make it" in full["brief"]
+    assert app._task_msg.get(new["id"]) == 42   # reaction targets origin
+    assert (10, "\U0001f44d") in app.tg.reacts
+
+
+def test_steer_ambiguous_asks_then_routes(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    t1 = app.store.task_create("PDF about backups", "b1")
+    t2 = app.store.task_create("flight research", "b2")
+
+    async def yes(text, task):
+        return True
+
+    app._is_steer = yes
+    run(app.handle({"text": "actually make it two pages", "message_id": 11}))
+    assert app._pending_steer is not None
+    assert any("Which task" in body for kind, body in app.tg.sent
+               if kind == "text")
+    run(app.handle({"text": f"#{t2}", "message_id": 12}))
+    srv.stop()
+    assert app.store.notes_take(t2) == ["actually make it two pages"]
+    assert app.store.notes_take(t1) == []
+    assert (12, "\U0001f44d") in app.tg.reacts
+
+
+def test_new_request_not_steered(tmp_path):
+    # an unrelated request while a task runs goes to the front agent
+    app, srv = make_app(tmp_path, [{"content": "NO"},
+                                   {"content": "Sunny, 31C."}])
+    app.store.task_create("PDF comparing Restic and Borg", "brief")
+    run(app.handle({"text": "what is the weather like?", "message_id": 13}))
+    srv.stop()
+    assert any("Sunny" in body for kind, body in app.tg.sent
+               if kind == "text")
+
+
+# ---------- /tasks elapsed ----------
+
+def test_tasks_shows_elapsed_for_running(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.store.task_create("running thing", "brief")
+    run(app.handle({"text": "/tasks", "message_id": 1}))
+    srv.stop()
+    out = next(b for k, b in app.tg.sent if k == "text" and "running" in b)
+    assert "(<1m)" in out or "(1m)" in out
+
+
+# ---------- path scrubbing ----------
+
+def test_clean_visible_strips_paths():
+    from solus.agent import _clean_visible
+    out = _clean_visible(
+        "saved at /data/data/com.termux/files/home/solus/data/out/x.pdf "
+        "(7,336 bytes)")
+    assert "/data" not in out and "x.pdf" in out
+
+
+def test_pdf_tool_result_has_no_absolute_path(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("pdf", {
+        "title": "Test", "filename": "test.pdf",
+        "body": "## A\nsome body text here"}, ctx))
+    srv.stop()
+    assert "/data" not in out and "out/" not in out
+
+
+def test_stop_replaces_eyes_with_stopped_reaction(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("slow thing", "brief")
+    app._task_msg[tid] = 42
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    async def main():
+        app.workers[tid] = asyncio.create_task(hang())
+        n = await app.stop_all()
+        assert n == 1
+
+    run(main())
+    srv.stop()
+    assert (42, "😐") in app.tg.reacts
+
+
+def test_recall_spans_archive_and_reminders(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.store.add_message("chat", "user", "remind me to call the dentist")
+    app.store.archive_session("chat")
+    app.store.reminder_add(time.time() + 3600, "call the dentist")
+    ctx = tools.ToolContext(app.cfg, app.store)
+    out = run(tools.run_tool("recall", {"query": "dentist reminder"}, ctx))
+    srv.stop()
+    assert "past chat" in out and "dentist" in out
+
+
+def test_ratelimit_retries_silently(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    calls = {"n": 0}
+    real = app.llm.chat
+
+    async def flaky(msgs, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise AllProvidersDown(0.01)
+        return {"content": "back online", "tool_calls": []}
+
+    async def main():
+        app.llm.chat = flaky
+        await app.handle({"text": "hello there friend", "message_id": 1})
+
+    run(main())
+    srv.stop()
+    assert any("back online" in b for k, b in app.tg.sent if k == "text")
+    assert not any("rate-limited" in b for k, b in app.tg.sent if k == "text")
+
+
+# ---------- backend hardening ----------
+
+def test_config_validate_catches_bad(tmp_path):
+    from solus.config import Config, Provider
+    p = Provider(name="p", base_url="http://x", api_key_env="K", model="m")
+    cfg = make_cfg(tmp_path, [p])
+    cfg.validate()  # sane config passes
+    cfg.quiet_start = 25
+    try:
+        cfg.validate()
+        assert False, "should have raised"
+    except ValueError as e:
+        assert "quiet" in str(e)
+
+
+def test_shutdown_parks_running_tasks(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("running thing", "brief")
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    async def main():
+        app.workers[tid] = asyncio.create_task(hang())
+        await app.shutdown()
+
+    run(main())
+    srv.stop()
+    assert app._stopping
+    row = [t for t in app.store.tasks() if t["id"] == tid][0]
+    assert row["status"] == "interrupted"
+
+
+def test_worker_timeout_fails_task_and_reports(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.cfg.worker_timeout = 0.2
+    tid = app.store.task_create("hanging task", "brief")
+
+    async def hang_run(*a, **k):
+        await asyncio.sleep(60)
+
+    async def main():
+        app._worker_run = hang_run
+        await app._worker(tid, "hanging task", "brief")
+        res = await asyncio.wait_for(app.results.get(), timeout=2)
+        return res
+
+    res = run(main())
+    srv.stop()
+    assert res["ok"] is False and "cap" in res["text"]
+    row = [t for t in app.store.tasks() if t["id"] == tid][0]
+    assert row["status"] == "failed"
+
+
+def test_auto_remember_stores_durable_facts(tmp_path):
+    app, srv = make_app(tmp_path,
+                        [{"content": "preference: likes short replies\n"
+                                     "fact: lives in Pune"}])
+    run(app._auto_remember("I live in Pune and I like short replies"))
+    srv.stop()
+    mem = "\n".join(app.store.memory_dump(10))
+    assert "Pune" in mem and "short replies" in mem
+
+
+def test_auto_remember_ignores_nothing(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "NOTHING"}])
+    run(app._auto_remember("lol nice one"))
+    srv.stop()
+    assert app.store.memory_dump(10) == []
+
+
+def test_heartbeat_dedups_identical_nudge(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "Task 3 looks stuck."},
+                                   {"content": "Task 3 looks stuck."}])
+    app._in_quiet_hours = lambda: False
+    app.store.task_create("stuck thing", "brief")
+    run(app._heartbeat_once())
+    run(app._heartbeat_once())
+    srv.stop()
+    nudges = [b for k, b in app.tg.sent if k == "text"]
+    assert nudges == ["Task 3 looks stuck."]
+
+
+def test_heartbeat_silent_means_silent(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "SILENT"}])
+    app._in_quiet_hours = lambda: False
+    run(app._heartbeat_once())
+    srv.stop()
+    assert app.tg.sent == []
+
+
+def test_trace_log_rotates(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    with open(app._log_path, "w") as f:
+        f.write("x" * 1_100_000)
+    app.trace("after_rotation")
+    srv.stop()
+    import os
+    assert os.path.exists(app._log_path + ".1")
+    assert os.path.getsize(app._log_path) < 1000
+
+
+def test_ratelimit_queues_with_reaction_only(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app._queue_base_delay = 0.01
+
+    async def down(msgs, **kw):
+        raise AllProvidersDown(0.01)
+
+    async def main():
+        app.llm.chat = down
+        await app.handle({"text": "tell me something good", "message_id": 5})
+        assert app.tg.sent == []                       # no rate-limit line
+        assert (5, "😴") in app.tg.reacts              # parked, reaction only
+        # a model frees up: the parked turn delivers the real answer
+        async def back(msgs, **kw):
+            return {"content": "all good now", "tool_calls": []}
+        app.llm.chat = back
+        await asyncio.sleep(0.3)
+
+    run(main())
+    srv.stop()
+    assert any("all good now" in b for k, b in app.tg.sent if k == "text")
+
+
+def test_old_db_migrates_and_every_handler_runs(tmp_path):
+    # a v1 database (no status on memory, no msg_id on reminders, no
+    # brief/files/finished on tasks, no audit/archive tables) must migrate
+    # cleanly and survive every command and a full chat turn
+    import sqlite3 as _sq
+    data = tmp_path / "data"
+    data.mkdir()
+    db = _sq.connect(str(data / "solus.db"))
+    db.executescript("""
+    CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session TEXT, role TEXT, content TEXT, ts REAL);
+    CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+        created REAL NOT NULL);
+    CREATE TABLE memory(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT, text TEXT, ts REAL);
+    CREATE TABLE reminders(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        due REAL NOT NULL, text TEXT NOT NULL,
+        fired INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO tasks(title, status, created) VALUES ('old task','done',1);
+    INSERT INTO memory(kind, text, ts) VALUES ('fact','old fact',1);
+    INSERT INTO reminders(due, text, fired)
+        VALUES (1, 'old reminder', 0);
+    """)
+    db.close()
+    script = [{"tool_calls": [("remember", {"kind": "fact", "text": "x"})]},
+              {"content": "noted"}]
+    app, srv = make_app(tmp_path, script)
+    app.store = Store(str(data))          # swap in the migrated old DB
+    app.cfg.data_dir = str(data)
+
+    async def main():
+        for cmd in ("/tasks", "/new", "/schedules", "/watches", "/rules",
+                    "/memory", "/audit", "/model", "/help", "/stop",
+                    "/wyd", "/nope"):
+            await app.handle({"text": cmd, "message_id": 1})
+        await app.handle({"text": "remember something", "message_id": 2})
+        ctx = tools.ToolContext(app.cfg, app.store)
+        await tools.run_tool("recall", {"query": "old fact"}, ctx)
+        await tools.run_tool("history_search", {"query": "old"}, ctx)
+        app.store.reminders_due(time.time())   # old reminder without msg_id
+        app.store.reminders_find("old")
+        app.store.task_get(1)
+        app.store.tasks()
+
+    run(main())
+    srv.stop()
+    errs = [b for k, b in app.tg.sent if k == "text" and "broke" in b]
+    assert errs == []
+
+
+def test_fresh_db_every_handler_runs(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "hi there"}])
+
+    async def main():
+        for cmd in ("/tasks", "/new", "/schedules", "/watches", "/rules",
+                    "/memory", "/audit", "/model", "/help", "/stop",
+                    "/wyd", "/nope"):
+            await app.handle({"text": cmd, "message_id": 1})
+        await app.handle({"text": "hello", "message_id": 2})
+
+    run(main())
+    srv.stop()
+    errs = [b for k, b in app.tg.sent if k == "text" and "broke" in b]
+    assert errs == []
+
+
+def test_unrelated_also_starts_new_task(tmp_path):
+    # "also compare X and Y" about a DIFFERENT topic is a new task, not a
+    # note on the running one
+    script = [
+        {"tool_calls": [("delegate_task",
+                         {"title": "Sync comparison PDF",
+                          "brief": "compare Syncthing and Resilio Sync"})]},
+        {"content": "On it."},
+    ]
+    app, srv = make_app(tmp_path, script)
+    app.store.task_create("Budget phones India", "brief")
+
+    async def no(text, task):
+        return False
+
+    async def main():
+        app._is_steer = no
+        await app.handle(
+            {"text": "also compare Syncthing and Resilio Sync in a PDF",
+             "message_id": 3})
+        await asyncio.sleep(0.1)
+        for w in app.workers.values():
+            w.cancel()
+
+    run(main())
+    srv.stop()
+    tid = app.store.tasks()[0]["id"]
+    assert app.store.notes_take(tid) == []
+    titles = [t["title"] for t in app.store.tasks()]
+    assert any("Sync" in t for t in titles)   # second task exists
+
+
+def test_boot_parks_interrupted_tasks(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("PDF comparing Restic and Borg",
+                                "make the pdf", origin_msg=42)
+    run(app._boot_recovery())
+    srv.stop()
+    rows = app.store.tasks()
+    old = [r for r in rows if r["id"] == tid][0]
+    assert old["status"] == "interrupted"
+    assert len(rows) == 1                       # never auto-revived
+    assert (42, "😐") in app.tg.reacts           # stale 👀 cleared
+    assert any("cut off" in b and "rerun" in b
+               for k, b in app.tg.sent if k == "text")
+
+
+def test_tasks_shows_only_running(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app.store.task_create("finished thing", "b")
+    tid = app.store.tasks()[0]["id"]
+    app.store.task_finish(tid, "done", "x", [])
+    run(app.handle({"text": "/tasks", "message_id": 1}))
+    assert any("Nothing running." == b for k, b in app.tg.sent
+               if k == "text")
+    app.store.task_create("live thing", "b")
+    run(app.handle({"text": "/tasks", "message_id": 2}))
+    run(app.handle({"text": "/history", "message_id": 3}))
+    srv.stop()
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    tasks_out = texts[-2]
+    history_out = texts[-1]
+    assert "live thing" in tasks_out and "finished thing" not in tasks_out
+    assert "finished thing" in history_out and "live thing" in history_out
+
+
+def test_send_retries_and_never_raises(tmp_path):
+    from solus.telegram import Telegram
+    tg = Telegram("token", [], None)
+    tg.chat_id = 1
+    calls = {"n": 0}
+
+    async def flaky(method, **kw):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise ConnectionError("blip")
+        return {"message_id": 9}
+
+    tg._post = flaky
+    mid = run(tg.send("hello"))
+    assert mid == 9 and calls["n"] == 3
+
+    async def dead(method, **kw):
+        raise ConnectionError("down")
+
+    tg._post = dead
+    mid = run(tg.send("hello again"))   # swallowed, no exception
+    assert mid is None
+
+
+def test_task_ids_never_reach_user():
+    from solus.agent import _clean_visible
+    assert _clean_visible("Task #24 is running - Goa trip") == \
+        "your task is running - Goa trip"
+
+
+def test_stop_and_restart_never_revive_and_no_contamination(tmp_path):
+    """The exact phone sequence: stop one task, interrupt another, then a
+    new request + question + 'do it' must not revive or duplicate them."""
+    import re
+    script = [
+        # "plan a 3 day trip to Goa" -> delegate
+        {"tool_calls": [("delegate_task",
+                         {"title": "3-Day Goa Trip Plan January",
+                          "brief": "3 days Goa, January, budget 20k"})]},
+        {"content": "On it."},
+        # "which day is the beach day" -> front answers + proposes
+        {"content": "Day 2 is the beach day. Want it as a PDF?"},
+        # "do it" -> delegate the PDF
+        {"tool_calls": [("delegate_task",
+                         {"title": "Goa trip PDF",
+                          "brief": "PDF of the Goa plan"})]},
+        {"content": "On it."},
+    ]
+    app, srv = make_app(tmp_path, script)
+
+    async def hang(*a, **k):
+        await asyncio.sleep(60)
+
+    async def no(text, task):
+        return False
+
+    async def main():
+        app._is_steer = no
+        app._worker_run = hang        # workers park; script serves front only
+        # 1. budget-phones task, then /stop
+        t1 = app.store.task_create("Budget phones India", "b", origin_msg=10)
+        app.workers[t1] = asyncio.create_task(hang())
+        app._task_msg[t1] = 10
+        await app.handle({"text": "/stop", "message_id": 11})
+        # 2. sync task interrupted by a restart
+        t2 = app.store.task_create("Syncthing vs Resilio", "b", origin_msg=12)
+        await app._boot_recovery()
+        # 3. the Goa sequence
+        await app.handle(
+            {"text": "plan a 3 day trip to Goa in January, budget 20k",
+             "message_id": 13})
+        await app.handle({"text": "which day is the beach day",
+                          "message_id": 14})
+        await app.handle({"text": "do it", "message_id": 15})
+        await asyncio.sleep(0.05)
+        for w in app.workers.values():
+            w.cancel()
+        return t1, t2
+
+    t1, t2 = run(main())
+    srv.stop()
+    rows = app.store.tasks()
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[t1]["status"] == "cancelled"       # stopped stays stopped
+    assert by_id[t2]["status"] == "interrupted"     # never revived
+    new = [r for r in rows if r["id"] not in (t1, t2)]
+    assert len(new) == 2                             # one Goa task + one PDF
+    assert not any("budget" in r["title"].lower()
+                   or "sync" in r["title"].lower() for r in new)
+    assert (10, "😐") in app.tg.reacts               # /stop cleared 👀
+    assert (12, "😐") in app.tg.reacts               # restart cleared 👀
+    texts = [b for k, b in app.tg.sent if k == "text"]
+    assert any("cut off" in b for b in texts)        # restart announced once
+    assert any("beach day" in b for b in texts)      # question answered
+    assert not any(re.search(r"#\d+", b) for b in texts)  # no internal ids
+
+
+def test_provider_pacing_skips_to_freer_model(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "one"}, {"content": "two"}],
+                        two_providers=True)
+    app.llm.cfg.providers[0].rpm = 1      # p1: one call per minute
+    m1 = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    m2 = run(app.llm.chat([{"role": "user", "content": "hi again"}]))
+    srv.stop()
+    assert m1["content"] == "one" and app.llm.last_served == "p2"
+    assert m2["content"] == "two"
+
+
+def test_day_cap_skips_provider(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "one"}, {"content": "two"}],
+                        two_providers=True)
+    app.llm.cfg.providers[0].rpd = 1
+    m1 = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    m2 = run(app.llm.chat([{"role": "user", "content": "hi again"}]))
+    srv.stop()
+    assert m1["content"] == "one"
+    assert app.llm.last_served == "p2" and m2["content"] == "two"
+
+
+def test_tokens_per_minute_cap_skips_provider(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": "one"}, {"content": "two"}],
+                        two_providers=True)
+    app.llm.cfg.providers[0].tpm = 100
+    app.llm._win_min["p1"] = [(time.time(), 500)]   # budget already spent
+    m = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    srv.stop()
+    assert app.llm.last_served == "p2" and m["content"] == "one"
+
+
+def test_example_config_loads_and_validates():
+    from solus.config import load
+    cfg = load("config.example.yaml")
+    by = {p.name: p for p in cfg.providers}
+    assert list(by) == ["nim-main", "nim-skills", "nim-vision",
+                        "groq-main", "zai-45-flash", "zai-47-flash",
+                        "openrouter-free", "kilo-free"]
+    assert by["zai-45-flash"].light and by["zai-45-flash"].max_inflight == 2
+    assert by["zai-47-flash"].max_inflight == 1
+    assert by["kilo-free"].keyless and by["openrouter-free"].rpd == 48
+    assert by["nim-main"].account == "nim-personal"
+    assert by["nim-skills"].account == "nim-skills-test"
+    assert by["nim-vision"].vision
+    off = [p.name for p in cfg.providers if not p.enabled]
+    assert off == ["groq-main", "zai-45-flash", "zai-47-flash",
+                   "openrouter-free", "kilo-free"]
+
+
+def test_keyless_provider_serves_without_key(tmp_path):
+    srv = MockLLMServer([{"content": "anon works"}])
+    from solus.config import Provider
+    p = Provider(name="kilo", base_url=srv.url, api_key_env="NO_SUCH_ENV_VAR",
+                 model="m", keyless=True)
+    import os
+    os.environ.pop("NO_SUCH_ENV_VAR", None)
+    cfg = make_cfg(tmp_path, [p])
+    app = Solus(cfg, Store(cfg.data_dir), LLM(cfg), FakeTG())
+    m = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    srv.stop()
+    assert m["content"] == "anon works"     # not skipped for a missing key
+
+
+def test_retry_after_header_sets_cooldown(tmp_path):
+    app, srv = make_app(tmp_path, [
+        {"status": 429, "headers": {"Retry-After": "60"}},
+        {"content": "via p2"}], two_providers=True)
+    m = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    srv.stop()
+    assert m["content"] == "via p2"
+    assert app.llm._down_until["p1"] > time.time()  # cooled, key rotates
+
+
+def test_concurrency_cap_serializes_provider(tmp_path):
+    srv = MockLLMServer([{"content": "a"}, {"content": "b"}])
+    from solus.config import Provider
+    p = Provider(name="zai", base_url=srv.url, api_key_env="K1",
+                 model="m", max_inflight=1)
+    import os
+    os.environ["K1"] = "test"
+    cfg = make_cfg(tmp_path, [p])
+    llm = LLM(cfg)
+
+    async def main():
+        t0 = time.time()
+        await asyncio.gather(
+            llm.chat([{"role": "user", "content": "1"}]),
+            llm.chat([{"role": "user", "content": "2"}]))
+        return time.time() - t0
+
+    # the mock answers instantly; a broken gate still passes this, so also
+    # assert the gate object exists and is a size-1 semaphore
+    run(main())
+    srv.stop()
+    gate = llm._inflight["zai"]
+    assert gate._value == 1
+
+
+def test_stop_cancels_parked_turn(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    app._queue_base_delay = 0.01
+
+    async def down(msgs, **kw):
+        raise AllProvidersDown(0.01)
+
+    async def main():
+        app.llm.chat = down
+        await app.handle({"text": "build me a comparison pdf",
+                          "message_id": 5})
+        assert app._queued                       # turn is parked
+        await app.stop_all()                     # /stop kills it too
+        async def back(msgs, **kw):
+            return {"content": "late answer", "tool_calls": []}
+        app.llm.chat = back
+        await asyncio.sleep(0.2)                 # retry would have fired
+
+    run(main())
+    srv.stop()
+    assert app.store.tasks() == []               # no zombie task (#28 bug)
+    assert not any("late answer" in b for k, b in app.tg.sent if k == "text")
+
+
+def test_status_grounded_in_task_table(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    msgs = app._front_messages("is it running?")
+    assert "Running tasks right now: none." in msgs[0]["content"]
+    app.store.task_create("Syncthing vs Resilio PDF", "b")
+    msgs = app._front_messages("is it running?")
+    srv.stop()
+    assert "Syncthing vs Resilio PDF" in msgs[0]["content"]
+
+
+def test_supervise_clean_shutdown():
+    from solus.__main__ import amain  # import smoke
+    import asyncio as _a
+
+    class FakeApp:
+        def __init__(self):
+            self.shutdown_called = False
+
+        async def run_forever(self):
+            await _a.sleep(60)
+
+        async def shutdown(self):
+            self.shutdown_called = True
+
+    class FakeTG:
+        async def close(self):
+            pass
+
+    async def main():
+        app = FakeApp()
+        stop = _a.Event()
+        runner = _a.create_task(app.run_forever())
+        waiter = _a.create_task(stop.wait())
+        _a.get_running_loop().call_later(0.05, stop.set)
+        await _a.wait({runner, waiter}, return_when=_a.FIRST_COMPLETED)
+        if not runner.done():
+            await app.shutdown()
+            await FakeTG().close()
+            await _a.wait({runner}, timeout=5)
+        if not runner.done():
+            runner.cancel()
+            await _a.wait({runner}, timeout=2)
+        elif not runner.cancelled() and runner.exception():
+            raise runner.exception()
+        waiter.cancel()
+        return app
+
+    app = run(main())
+    assert app.shutdown_called        # no InvalidStateError, clean exit
+
+
+def test_worker_cap_queues_extras(tmp_path):
+    script = [{"tool_calls": [("shell", {"command": "sleep 1"})]},
+              {"content": "first done"}, {"content": "second done"}]
+    app, srv = make_app(tmp_path, script)
+    app.semaphore = asyncio.Semaphore(1)          # cap = 1
+    events = []
+    orig = app.trace
+    def rec(event, **fields):
+        events.append(event)
+        orig(event, **fields)
+    app.trace = rec
+
+    async def main():
+        t1 = await app.delegate("first", "b")
+        t2 = await app.delegate("second", "b")
+        saw_queued = False
+        for _ in range(500):
+            if t2 in app._waiting:
+                saw_queued = True
+            rows = {r["id"]: r["status"] for r in app.store.tasks()}
+            if rows.get(t1) != "running" and rows.get(t2) != "running":
+                break
+            await asyncio.sleep(0.02)
+        return t1, t2, saw_queued
+
+    t1, t2, saw_queued = run(asyncio.wait_for(main(), timeout=30))
+    rows = {r["id"]: r["status"] for r in app.store.tasks()}
+    assert rows[t1] == "done" and rows[t2] == "done"   # queued, not failed
+    assert saw_queued                                   # t2 parked on the cap
+    starts = [e for e in events if e == "task_start"]
+    finishes = [e for e in events if e == "task_finish"]
+    assert events.index("task_start") < events.index("task_finish")
+    srv.stop()
+
+
+def test_status_block_marks_queued(tmp_path):
+    app, srv = make_app(tmp_path, [])
+    tid = app.store.task_create("Goa trip plan", "b")
+    app._waiting.add(tid)
+    msgs = app._front_messages("status?")
+    srv.stop()
+    assert "Goa trip plan (waiting to start)" in msgs[0]["content"]
+
+
+def test_workers_autoscale_with_nim_pool(tmp_path):
+    from solus.agent import effective_workers
+    base = make_cfg(tmp_path, [Provider(name="p1", base_url="https://x",
+                                        api_key_env="K1", model="m")])
+    base.max_workers = 0
+    assert effective_workers(base) == 0          # default: no fixed cap
+    base.max_workers = 2                         # an explicit cap of 2
+    assert effective_workers(base) == 2          # no pool: keep 2
+
+    nim = lambda n: Provider(name=f"nim-{n}",
+                             base_url="https://integrate.api.nvidia.com/v1",
+                             api_key_env=f"K{n}", model="m", rpm=35,
+                             account=f"acct-{n}")
+    base.providers += [nim(1), nim(2)]           # 70 RPM total
+    assert effective_workers(base) == 8          # 70//6=11, capped at 8
+    base.workers_max = 6
+    assert effective_workers(base) == 6
+    base.workers_max = 8
+    base.providers.append(nim(3))                # 105 RPM total
+    assert effective_workers(base) == 8          # 105//6=17, still capped
+    # one NIM account with two keys counts as one account
+    solo = make_cfg(tmp_path, [nim(1)])
+    solo.max_workers = 2
+    assert effective_workers(solo) == 2
+
+
+def test_unkeyed_providers_skip_but_keyless_ok(tmp_path, monkeypatch):
+    keyed = Provider(name="groq", base_url="https://x", api_key_env="NOPE_GROQ",
+                     model="m")
+    keyless = Provider(name="kilo", base_url="https://x",
+                       api_key_env="KILO_API_KEY", model="m", keyless=True)
+    cfg = make_cfg(tmp_path, [keyed, keyless])
+    monkeypatch.delenv("NOPE_GROQ", raising=False)
+    assert [p.name for p in cfg.unkeyed()] == ["groq"]
+    assert cfg.any_usable()                 # kilo still usable without a key
+    llm = LLM(cfg)
+    assert [p.name for p in llm._available()] == ["kilo"]
+
+
+def test_example_config_current_model_ids():
+    import yaml, pathlib
+    raw = yaml.safe_load(
+        pathlib.Path("config.example.yaml").read_text())
+    models = {p["name"]: p["model"] for p in raw["providers"]}
+    assert models["nim-main"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert models["nim-vision"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert models["kilo-free"] == "kilo-auto/free"
+
+
+def test_disabled_providers_never_called(tmp_path, monkeypatch):
+    off = Provider(name="groq", base_url="https://x", api_key_env="NOPE_GROQ",
+                   model="m", enabled=False)
+    on = Provider(name="nim", base_url="https://x", api_key_env="K1",
+                  model="m")
+    cfg = make_cfg(tmp_path, [off, on])
+    monkeypatch.setenv("K1", "k")
+    monkeypatch.setenv("NOPE_GROQ", "k")   # even with a key, disabled stays off
+    llm = LLM(cfg)
+    assert [p.name for p in llm._available()] == ["nim"]
+    assert cfg.unkeyed() == []             # disabled not flagged as missing key
+    assert any("disabled" in l for l in llm.status_lines())
+
+
+def test_example_config_nim_pool_only(tmp_path, monkeypatch):
+    import yaml, pathlib
+    raw = yaml.safe_load(pathlib.Path("config.example.yaml").read_text())
+    active = [p["name"] for p in raw["providers"] if p.get("enabled", True)]
+    assert active == ["nim-main", "nim-skills", "nim-vision"]
+    accounts = {p["account"] for p in raw["providers"]
+                if p.get("enabled", True) and "nvidia" in p["base_url"]}
+    assert accounts == {"nim-personal", "nim-skills-test"}
+
+
+def test_two_empty_completions_in_a_row_stop_the_chain(tmp_path):
+    app, srv = make_app(tmp_path, [{"content": ""}] * 4, two_providers=True)
+    out = run(app.llm.chat([{"role": "user", "content": "hi"}]))
+    assert out["empty"] is True and out["content"] == ""
+    n = len(srv.requests)
+    assert n == 4                      # each provider asked, boosted once
+    # the counter resets after a real answer
+    srv2_app, srv2 = make_app(tmp_path / "b", [{"content": "fine"}])
+    out = run(srv2_app.llm.chat([{"role": "user", "content": "hi"}]))
+    assert out["content"] == "fine" and not out.get("empty")
+    srv.stop()
+    srv2.stop()

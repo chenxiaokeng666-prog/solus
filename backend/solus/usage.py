@@ -1,0 +1,196 @@
+"""Token and cost accounting, per day, provider and task, plus a daily
+budget cap.
+
+Every successful model call is recorded (tokens in/out, calls, cost from the
+provider's price_in / price_out per million tokens; 0 when unpriced). The
+cap is a daily limit in USD and/or tokens, set with POST /v1/usage/budget.
+Once today's total reaches it, work the owner did not start (background
+jobs, scheduled and heartbeat tasks) is paused; the owner's own chat and the
+tasks started from their messages keep running. 0 means no cap.
+
+The cap is checked before each model call, not during one: calls already
+in flight when it is hit still finish, and other tasks that started just
+before can each add one more call, so spend can overshoot by a few calls.
+Calls to providers with no price set cost 0, so a USD cap does not see
+them; use a token cap there."""
+import contextvars
+import json
+import math
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+# (task_id or None, owner_initiated) of the work making the model call
+CTX: contextvars.ContextVar = contextvars.ContextVar(
+    "usage_ctx", default=(None, True))
+
+
+TZ = None           # set from config.timezone by the agent
+KEEP_DAYS = 90
+
+
+def configure(tz_name) -> None:
+    global TZ
+    try:
+        TZ = ZoneInfo(tz_name) if tz_name else None
+    except Exception:
+        TZ = None
+
+
+def today(offset_days: int = 0) -> str:
+    d = datetime.now(TZ) - timedelta(days=offset_days)
+    return d.strftime("%Y-%m-%d")
+
+
+def cost_of(provider, prompt: int, completion: int) -> float:
+    pi = float(getattr(provider, "price_in", 0) or 0)
+    po = float(getattr(provider, "price_out", 0) or 0)
+    return (prompt * pi + completion * po) / 1_000_000
+
+
+def record(store, provider, prompt: int, completion: int,
+           task_id=None, owner: bool = True, estimated: bool = False) -> None:
+    cost = cost_of(provider, prompt, completion)
+    unpriced = 0 if (getattr(provider, "price_in", 0)
+                     or getattr(provider, "price_out", 0)) else 1
+    store.db.execute(
+        "INSERT INTO usage(day, provider, task_id, owner, calls, prompt, "
+        "completion, cost, unpriced, estimated) VALUES (?,?,?,?,1,?,?,?,?,?) "
+        "ON CONFLICT(day, provider, task_id, owner) DO UPDATE SET "
+        "calls=calls+1, prompt=prompt+excluded.prompt, "
+        "completion=completion+excluded.completion, cost=cost+excluded.cost, "
+        "unpriced=unpriced+excluded.unpriced, "
+        "estimated=estimated+excluded.estimated",
+        (today(), provider.name, task_id if task_id else 0,
+         1 if owner else 0, int(prompt), int(completion), cost, unpriced,
+         1 if estimated else 0))
+    if store.kv_get("usage_pruned", "") != today():
+        store.db.execute("DELETE FROM usage WHERE day < ?",
+                         (today(KEEP_DAYS),))
+        store.kv_set("usage_pruned", today())
+    store.db.commit()
+
+
+def estimate_tokens(text: str) -> int:
+    return max(1, len(text or "") // 4)
+
+
+def _finite(v, name: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v) or v < 0 or v > 1e12:
+        raise ValueError(f"{name} must be a finite number, 0 or more")
+    return v
+
+
+def get_budget(store) -> dict:
+    try:
+        b = json.loads(store.kv_get("usage_budget", "") or "{}")
+    except ValueError:
+        b = {}
+    return {"usd": float(b.get("usd") or 0), "tokens": int(b.get("tokens") or 0)}
+
+
+def set_budget(store, usd=None, tokens=None) -> dict:
+    b = get_budget(store)
+    for k, v, cast in (("usd", usd, float), ("tokens", tokens, int)):
+        if v is None:
+            continue
+        b[k] = cast(_finite(v, k))
+    store.kv_set("usage_budget", json.dumps(b))
+    return b
+
+
+def day_total(store, day: str | None = None) -> dict:
+    r = store.db.execute(
+        "SELECT COALESCE(SUM(calls),0) c, COALESCE(SUM(prompt),0) p, "
+        "COALESCE(SUM(completion),0) o, COALESCE(SUM(cost),0) usd "
+        "FROM usage WHERE day = ?", (day or today(),)).fetchone()
+    return {"calls": r["c"], "prompt": r["p"], "completion": r["o"],
+            "tokens": r["p"] + r["o"], "cost": round(r["usd"], 6)}
+
+
+def over_budget(store) -> bool:
+    b = get_budget(store)
+    if not (b["usd"] or b["tokens"]):
+        return False
+    t = day_total(store)
+    return bool((b["usd"] and t["cost"] >= b["usd"])
+                or (b["tokens"] and t["tokens"] >= b["tokens"]))
+
+
+def paused_for(store, owner: bool) -> bool:
+    """True when this work must not run: the cap is hit and the owner did
+    not start it."""
+    return (not owner) and over_budget(store)
+
+
+def fraction(store) -> float:
+    """How much of the daily cap is used (0 when there is no cap)."""
+    b = get_budget(store)
+    t = day_total(store)
+    r = [0.0]
+    if b["usd"]:
+        r.append(t["cost"] / b["usd"])
+    if b["tokens"]:
+        r.append(t["tokens"] / b["tokens"])
+    return max(r)
+
+
+def pending_notices(store) -> list:
+    """Notices not yet sent today: "80" at 80% of the cap, "cap" at the
+    cap. Each goes out once per day."""
+    f = fraction(store)
+    try:
+        d, _, got = (store.kv_get("usage_notified", "") or "").partition(":")
+    except Exception:
+        d, got = "", ""
+    sent = set(got.split(",")) if d == today() else set()
+    out = []
+    if f >= 1.0 and "cap" not in sent:
+        out.append("cap")
+    elif 0.8 <= f < 1.0 and "80" not in sent:
+        out.append("80")
+    if out:
+        sent.add(out[0])
+        if out[0] == "cap":
+            sent.add("80")          # no 80% notice after the cap one
+        store.kv_set("usage_notified", f"{today()}:{','.join(sorted(sent))}")
+    return out
+
+
+def _rows(store, sql: str, args=()) -> list:
+    return [dict(r) for r in store.db.execute(sql, args).fetchall()]
+
+
+def summary(store, days: int = 7) -> dict:
+    days = max(1, min(int(days), 90))
+    since = today(days - 1)
+    cols = ("SUM(calls) calls, SUM(prompt) prompt, SUM(completion) completion,"
+            " SUM(prompt)+SUM(completion) tokens, ROUND(SUM(cost),6) cost")
+    by_day = _rows(store, f"SELECT day, {cols} FROM usage WHERE day >= ? "
+                   "GROUP BY day ORDER BY day DESC", (since,))
+    by_prov = _rows(store, f"SELECT provider, {cols} FROM usage "
+                    "WHERE day >= ? GROUP BY provider ORDER BY tokens DESC",
+                    (since,))
+    by_task = _rows(store, f"SELECT u.task_id, t.title, {cols} FROM usage u "
+                    "LEFT JOIN tasks t ON t.id = u.task_id "
+                    "WHERE u.day >= ? AND u.task_id > 0 "
+                    "GROUP BY u.task_id ORDER BY tokens DESC LIMIT 20",
+                    (since,))
+    b = get_budget(store)
+    r = store.db.execute(
+        "SELECT COALESCE(SUM(unpriced),0) u, COALESCE(SUM(estimated),0) e "
+        "FROM usage WHERE day = ?", (today(),)).fetchone()
+    unpriced = _rows(store, "SELECT DISTINCT provider FROM usage WHERE "
+                     "day = ? AND unpriced > 0", (today(),))
+    warnings = []
+    if b["usd"] and r["u"]:
+        names = ", ".join(x["provider"] for x in unpriced)
+        warnings.append(
+            f"The USD budget cannot count calls to unpriced providers "
+            f"({names}); set price_in/price_out or use a token cap.")
+    return {"days": days, "today": day_total(store), "budget": b,
+            "unpriced_calls": r["u"], "estimated_calls": r["e"],
+            "warnings": warnings,
+            "paused": over_budget(store),
+            "by_day": by_day, "by_provider": by_prov, "by_task": by_task}

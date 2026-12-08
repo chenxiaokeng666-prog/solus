@@ -1,0 +1,675 @@
+"""Telegram Bot API client: long polling in, plain messages and documents out.
+
+Raw HTTP, no framework. One chat (the owner's) is all we serve.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+
+import re as _re
+
+import httpx
+
+from .visible import scrub_ids, strip_placeholders
+
+API = "https://api.telegram.org"
+
+TYPING_RESEND = 4.0    # the action expires server-side after ~5s
+TYPING_CAP = 300.0     # O: hard cap 5 min, whatever the caller does
+
+
+class Telegram:
+    def __init__(self, token: str, allowed_users: list[int], store=None,
+                 pairing=None):
+        self.token = token
+        self.static_ids = list(allowed_users)
+        self.static_allowed = set(allowed_users)
+        self.pairing = pairing
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=15.0))
+        self._store = store
+        self._offset = int(store.kv_get("tg_offset", "0")) if store else 0
+        self._fails = 0
+        self.chat_id: int | None = None
+        if store:
+            saved = store.kv_get("tg_chat_id")
+            if saved:
+                self.chat_id = int(saved)
+        if self.chat_id is None and len(self.allowed) == 1:
+            # a private chat with a bot has the user's id as its chat id, so
+            # boot-time sends work before the first incoming message
+            self.chat_id = next(iter(self.allowed))
+        self.bot_username = ""
+        self._albums: dict[str, dict] = {}   # media_group_id -> buffered items
+        self._typing_task: asyncio.Task | None = None
+        self._typing_stop = asyncio.Event()
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _url(self, method: str) -> str:
+        return f"{API}/bot{self.token}/{method}"
+
+    async def _post(self, method: str, **kwargs) -> dict:
+        r = await self._client.post(self._url(method), **kwargs)
+        data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"telegram {method} failed: {str(data)[:200]}")
+        return data["result"]
+
+    async def setup(self) -> None:
+        """Bot identity + slash-command menu. Called once at startup."""
+        try:
+            me = await self._post("getMe")
+            self.bot_username = me.get("username", "")
+            await self._post("setMyCommands", json={"commands": [
+                {"command": "new", "description": "fresh session, memory stays"},
+                {"command": "stop", "description": "cancel running tasks"},
+                {"command": "tasks", "description": "list work"},
+                {"command": "wyd", "description": "what are you doing now"},
+                {"command": "watches", "description": "page watches"},
+                {"command": "model", "description": "provider chain status"},
+                {"command": "schedules", "description": "list schedules"},
+                {"command": "rules", "description": "standing approvals"},
+                {"command": "memory", "description": "what I remember"},
+                {"command": "help", "description": "commands"},
+            ]})
+        except (httpx.HTTPError, RuntimeError) as e:
+            print(f"[setup] {e}", flush=True)
+
+    @property
+    def owner_id(self) -> int | None:
+        """The one owner: the first configured id, else the person paired
+        first. Only the owner's messages set the chat replies go to."""
+        if self.static_ids:
+            return self.static_ids[0]
+        return self.pairing.owner() if self.pairing is not None else None
+
+    @property
+    def allowed(self) -> set:
+        """Configured ids, or (when none) the single paired owner."""
+        if self.static_allowed:
+            return set(self.static_allowed)
+        o = self.owner_id
+        return {o} if o is not None else set()
+
+    async def _pair_greeting(self, m: dict) -> None:
+        """An unknown person in a private chat: give them a pairing code
+        (rate limited) so the owner can approve them from the app."""
+        frm = m.get("from") or {}
+        chat = m.get("chat") or {}
+        if self.pairing is None or chat.get("type", "private") != "private" \
+                or frm.get("is_bot") or frm.get("id") is None:
+            return
+        code = self.pairing.request(
+            int(frm["id"]), (frm.get("first_name") or frm.get("username")
+                             or ""), owner_exists=self.owner_id is not None)
+        if not code:
+            # An owner already exists: Hermes's one-time decline. Say the
+            # bot is private (rate limited) instead of leaving silence.
+            if self.owner_id is not None \
+                    and self.pairing.decline_notice(int(frm["id"])):
+                await self._post_quiet("sendMessage", json={
+                    "chat_id": chat.get("id"),
+                    "text": "This bot is private. Only its owner can use it."})
+            return
+        print(f"[telegram] pairing request from user {frm['id']}", flush=True)
+        await self._post_quiet("sendMessage", json={
+            "chat_id": chat.get("id"),
+            "text": f"Hi. To use this bot, ask the owner to approve code "
+                    f"{code} in the Solus app. It expires in an hour."})
+
+    async def poll(self) -> list[dict]:
+        """Long-poll once; returns normalized incoming messages."""
+        try:
+            updates = await self._post(
+                "getUpdates",
+                json={"offset": self._offset, "timeout": 30,
+                      "allowed_updates": ["message", "edited_message",
+                                          "callback_query"]},
+            )
+        except (httpx.HTTPError, RuntimeError):
+            self._fails += 1
+            # reconnect with backoff; a dead channel must never stay dead
+            await asyncio.sleep(min(5 * self._fails, 60))
+            return []
+        self._fails = 0
+
+        out = []
+        for u in updates:
+            self._offset = max(self._offset, u["update_id"] + 1)
+            cb = u.get("callback_query")
+            if cb:
+                frm = cb.get("from") or {}
+                if frm.get("id") in self.allowed:
+                    msg = cb.get("message") or {}
+                    if frm.get("id") == self.owner_id:
+                        self.chat_id = (msg.get("chat") or {}).get(
+                            "id", self.chat_id)
+                    out.append({"callback_id": cb["id"],
+                                "data": cb.get("data", ""),
+                                "message_id": msg.get("message_id")})
+                else:
+                    # Hermes gates button taps on the callback allowlist and
+                    # answers a refusal; a silent drop leaves the tapper's
+                    # client spinning on the button forever.
+                    await self.answer_callback(cb["id"],
+                                               "This bot is private.")
+                continue
+            m = u.get("message") or u.get("edited_message")
+            if not m:
+                continue
+            frm = m.get("from") or {}
+            if frm.get("id") not in self.allowed:
+                await self._pair_greeting(m)
+                continue
+            chat = m.get("chat") or {}
+            chat_type = chat.get("type", "private")
+            if frm.get("id") == self.owner_id:
+                self.chat_id = chat.get("id", self.chat_id)
+            if self._store and self.chat_id is not None \
+                    and chat_type == "private" \
+                    and frm.get("id") == self.owner_id:
+                self._store.kv_set("tg_chat_id", str(self.chat_id))
+            text = m.get("text") or ""
+            # groups: answer only when mentioned or replied to
+            if chat_type in ("group", "supergroup"):
+                mention = f"@{self.bot_username}" if self.bot_username else ""
+                replied_to_bot = ((m.get("reply_to_message") or {})
+                                  .get("from") or {}).get("is_bot")
+                if mention and mention in text:
+                    text = text.replace(mention, "").strip()
+                elif not replied_to_bot:
+                    continue
+            item = {"text": text, "message_id": m["message_id"],
+                    "edited": "edited_message" in u}
+            if m.get("media_group_id"):
+                item["media_group_id"] = m["media_group_id"]
+            if m.get("photo"):
+                item["photo_file_id"] = m["photo"][-1]["file_id"]
+                item["text"] = m.get("caption") or "What is in this photo?"
+            if m.get("voice"):
+                item["voice_file_id"] = m["voice"]["file_id"]
+            if m.get("document"):
+                item["document_file_id"] = m["document"]["file_id"]
+                item["document_name"] = m["document"].get("file_name", "file")
+                item["text"] = m.get("caption") or ""
+            out.append(item)
+        if updates and self._store:
+            # persist the offset AFTER advancing it: the old code saved the
+            # pre-batch value, so a restart replayed the last batch
+            self._store.kv_set("tg_offset", str(self._offset))
+        return out
+
+    async def _post_quiet(self, method: str, **kwargs):
+        """Sends retry transient failures with backoff, then log and return
+        None: a lost message must never raise into the handler that already
+        did the work (a false 'something broke' is worse than silence).
+        A markup parse rejection is final: retrying the same text can never
+        succeed, so fail fast and let the caller fall back to plain."""
+        delay = 1.0
+        for attempt in range(3):
+            try:
+                return await self._post(method, **kwargs)
+            except Exception as e:
+                if "can't parse" in str(e).lower():
+                    print(f"[send] {method} markup rejected: {e}", flush=True)
+                    return None
+                if attempt == 2:
+                    print(f"[send] {method} failed after retries: {e}",
+                          flush=True)
+                    return None
+                await asyncio.sleep(delay)
+                delay *= 2
+
+    async def send(self, text: str, reply_to: int | None = None,
+                   buttons: list | None = None) -> int | None:
+        """Send text; returns message_id of the last chunk. buttons: one row of
+        (label, callback_data) tuples rendered as an inline keyboard."""
+        if self.chat_id is None:
+            return None
+        text = strip_placeholders(text.replace("\x00", ""))   # NUL: rejected
+        print(f"[telegram] send chars={len(text)} reply_to={reply_to}",
+              flush=True)
+        if not buttons and not any(c.isalnum() or c == "?" for c in text):
+            return None     # emoji/punctuation-only text is never a reply
+        if buttons:
+            # Approvals and any buttoned prompt are sent raw (no HTML, no
+            # marker stripping): a command like rm -rf *.log *.tmp must
+            # never be rendered or altered.
+            # Buttons ride on the LAST chunk only, so nobody taps before
+            # reading the whole message.
+            last_id = None
+            markup = {"inline_keyboard": [[
+                {"text": label, "callback_data": data}
+                for label, data in buttons]]}
+            # raw: no markdown stripping either, so backticks, __x__, ** and
+            # a leading # reach the owner exactly as they will run
+            chunks = _cap_chunks(_split(text))
+            for k, chunk in enumerate(chunks):
+                payload = {"chat_id": self.chat_id, "text": chunk}
+                if k == len(chunks) - 1:
+                    payload["reply_markup"] = markup
+                if reply_to:
+                    payload["reply_to_message_id"] = reply_to
+                res = await self._post_quiet("sendMessage", json=payload)
+                last_id = res.get("message_id") if res else None
+                reply_to = None
+            return last_id
+        last_id = None
+        # Split the scrubbed source once (fence-aware, length-capped), then
+        # render each chunk: HTML entities can never straddle a message
+        # boundary and every chunk fits Telegram's cap.
+        for chunk, plain_text in _rendered(text):
+            payload = {"chat_id": self.chat_id, "text": chunk,
+                       "parse_mode": "HTML"}
+            if reply_to:
+                payload["reply_to_message_id"] = reply_to
+            res = await self._post_quiet("sendMessage", json=payload)
+            if res is None:
+                # Markup rejected or the send failed: never lose the words.
+                plain = {"chat_id": self.chat_id, "text": plain_text[:4000]}
+                if reply_to:
+                    plain["reply_to_message_id"] = reply_to
+                res = await self._post_quiet("sendMessage", json=plain)
+            last_id = res.get("message_id") if res else None
+            reply_to = None
+        return last_id
+
+    async def send_document(self, path: str, caption: str = "") -> None:
+        if self.chat_id is None:
+            return
+        with open(path, "rb") as f:
+            await self._post(
+                "sendDocument",  # via quiet retry
+                data={"chat_id": str(self.chat_id), "caption": caption[:1000]},
+                files={"document": (os.path.basename(path), f)},
+            )
+
+    async def send_photo(self, path: str, caption: str = "",
+                         reply_to: int | None = None) -> None:
+        if self.chat_id is None:
+            return
+        try:
+            if os.path.getsize(path) > self.PHOTO_LIMIT:
+                # over the Bot API photo cap: send it as a file instead
+                return await self.send_document(path, caption)
+        except OSError:
+            pass
+        data = {"chat_id": str(self.chat_id), "caption": caption[:1000]}
+        if reply_to:
+            data["reply_to_message_id"] = str(reply_to)
+        with open(path, "rb") as f:
+            await self._post_quiet("sendPhoto", data=data,
+                             files={"photo": (os.path.basename(path), f)})
+
+    # Bot API photo cap; anything bigger must travel as a document
+    PHOTO_LIMIT = 10 * 1024 * 1024
+
+    async def send_album(self, paths: list, caption: str = "",
+                         reply_to: int | None = None) -> bool:
+        """Photos as one media group (Telegram caps groups at 10); the
+        caption rides on the first item. Files open only for the send.
+        A group with any file over 10MB goes as documents, and a failed
+        group is resent as documents. Returns True when it landed."""
+        if self.chat_id is None or not paths:
+            return False
+        caption = caption.replace("\x00", "")
+        ok = True
+        for i in range(0, len(paths), 10):
+            group = paths[i:i + 10]
+            cap = caption if i == 0 else ""
+            kind = "photo"
+            try:
+                if any(os.path.getsize(p) > self.PHOTO_LIMIT for p in group):
+                    kind = "document"   # oversized photos only send as files
+            except OSError:
+                kind = "document"
+            landed = await self._send_group(group, kind, cap, reply_to)
+            if not landed and kind == "photo":
+                # album rejected: resend the same files as documents
+                landed = await self._send_group(group, "document", cap,
+                                                reply_to)
+            ok = ok and landed
+        return ok
+
+    async def _send_group(self, group: list, kind: str, caption: str,
+                          reply_to: int | None) -> bool:
+        media, files, handles = [], {}, []
+        try:
+            for j, p in enumerate(group):
+                key = f"file{j}"
+                f = open(p, "rb")
+                handles.append(f)
+                files[key] = (os.path.basename(p), f)
+                item = {"type": kind, "media": f"attach://{key}"}
+                if j == 0 and caption:
+                    item["caption"] = caption[:1000]
+                media.append(item)
+            data = {"chat_id": str(self.chat_id),
+                    "media": json.dumps(media)}
+            if reply_to:
+                data["reply_to_message_id"] = str(reply_to)
+            res = await self._post_quiet("sendMediaGroup", data=data,
+                                         files=files)
+            return res is not None
+        except OSError:
+            return False
+        finally:
+            for f in handles:
+                f.close()
+
+    async def react(self, message_id: int, emoji: str = "\U0001f440") -> None:
+        """Fire-and-forget message reaction; failure is never fatal."""
+        if self.chat_id is None or not message_id:
+            return
+        try:
+            await self._post("setMessageReaction", json={
+                "chat_id": self.chat_id, "message_id": message_id,
+                "reaction": [{"type": "emoji", "emoji": emoji}]})
+        except Exception as e:
+            # cosmetic, but invisible failures hid a completion-reaction
+            # bug once: log every failure
+            print(f"[react] {emoji} on {message_id} failed: "
+                  f"{type(e).__name__}: {e}", flush=True)
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        try:
+            await self._post("answerCallbackQuery",
+                             json={"callback_query_id": callback_id,
+                                   "text": text[:190]})
+        except (httpx.HTTPError, RuntimeError):
+            pass
+
+    async def edit_message(self, message_id: int, text: str) -> None:
+        if self.chat_id is None or not message_id:
+            return
+        try:
+            await self._post("editMessageText", json={
+                "chat_id": self.chat_id, "message_id": message_id,
+                "text": _plain(text)[:4000]})
+        except (httpx.HTTPError, RuntimeError):
+            pass
+
+    async def typing(self) -> None:
+        if self.chat_id is None:
+            return
+        try:
+            await self._post("sendChatAction",
+                             json={"chat_id": self.chat_id, "action": "typing"})
+        except (httpx.HTTPError, RuntimeError):
+            pass
+
+    def typing_start(self) -> None:
+        """O: show typing immediately and resend every 4s until
+        typing_stop; one loop no matter how many starts."""
+        if self._typing_task is not None and not self._typing_task.done():
+            return
+        self._typing_stop.clear()
+        self._typing_task = asyncio.create_task(self._typing_run())
+
+    async def _typing_run(self) -> None:
+        t0 = asyncio.get_running_loop().time()
+        while not self._typing_stop.is_set() \
+                and asyncio.get_running_loop().time() - t0 < TYPING_CAP:
+            await self.typing()
+            try:
+                await asyncio.wait_for(self._typing_stop.wait(),
+                                       TYPING_RESEND)
+            except asyncio.TimeoutError:
+                pass
+
+    async def typing_stop(self) -> None:
+        """Idempotent stop; safe when typing never started."""
+        self._typing_stop.set()
+        task = self._typing_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, 2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+
+    async def file_bytes(self, file_id: str) -> bytes:
+        info = await self._post("getFile", json={"file_id": file_id})
+        url = f"{API}/file/bot{self.token}/{info['file_path']}"
+        r = await self._client.get(url, timeout=60)
+        r.raise_for_status()
+        return r.content
+
+
+_MD_PATTERNS = [
+    (_re.compile(r"\*\*(.+?)\*\*"), r"\1"),
+    (_re.compile(r"__(.+?)__"), r"\1"),
+    (_re.compile(r"`([^`\n]+)`"), r"\1"),
+    (_re.compile(r"(?m)^#{1,3}\s+"), ""),
+]
+
+
+def _plain(text: str) -> str:
+    """Outgoing text renders raw: strip markdown markers (worker reports
+    and model replies sometimes carry **bold** or ## headings)."""
+    for pat, rep in _MD_PATTERNS:
+        text = pat.sub(rep, text)
+    return scrub_ids(text)
+
+
+def _split(text: str, limit: int = 4000) -> list[str]:
+    """Split for Telegram's 4096 cap: at newlines, then at spaces, never
+    mid-word unless one word alone exceeds the limit (hard split). A code
+    fence is never left dangling across chunks: the chunk closes it and
+    the next chunk reopens it."""
+    if len(text) <= limit:
+        return [text]
+    lines = []
+    for raw in text.split("\n"):
+        while len(raw) > limit:
+            cut = raw.rfind(" ", 0, limit + 1)
+            if cut <= 0:
+                cut = limit          # no space at all: hard split
+            lines.append(raw[:cut])
+            raw = raw[cut:].lstrip(" ")
+        lines.append(raw)
+    chunks, cur, fence = [], "", ""
+    for line in lines:
+        stripped = line.strip()
+        reserve = 4 if fence else 0          # room for a closing fence
+        if cur and len(cur) + 1 + len(line) + reserve > limit:
+            if fence:
+                chunks.append(cur + "\n```")
+                cur = fence + "\n" + line
+            else:
+                chunks.append(cur)
+                cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+        if stripped.startswith("```"):
+            fence = "" if fence else stripped     # real fence toggles
+    if cur:
+        chunks.append(cur + "\n```" if fence else cur)
+    return chunks or [text[:limit]]
+
+
+def _esc(text: str) -> str:
+    """HTML-escape for Telegram: &, <, > (and quotes inside attributes)."""
+    return (text.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+_FENCE_RE = _re.compile(r"```(\w*)\n?(.*?)```", _re.DOTALL)
+_CODE_RE = _re.compile(r"`([^`\n]+)`")
+_LINK_RE = _re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+_BOLD_RE = _re.compile(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__")
+# style bodies must start and end with a non-space, so arithmetic
+# ("5 * 3 * 2") and globs ("*.log *.tmp") never italicize
+_ITALIC_RE = _re.compile(
+    r"(?<![A-Za-z0-9*])\*(\S(?:[^*\n]*\S)?)\*(?![A-Za-z0-9*])"
+    r"|(?<![A-Za-z0-9_])_(\S(?:[^_\n]*\S)?)_(?![A-Za-z0-9_])")
+_STASH = "\x00%d\x00"
+
+_HOSTISH_RE = _re.compile(
+    r"^(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:/\S*)?$",
+    _re.IGNORECASE)
+
+
+def _label_host(label: str):
+    """The host a link label names, when the label itself looks like a
+    domain or URL ('google.com', 'https://x.dev/a'); None for plain words."""
+    m = _HOSTISH_RE.match(label.strip())
+    return m.group(1).lower() if m else None
+
+
+def _url_host(url: str) -> str:
+    host = url.split("//", 1)[-1].split("/", 1)[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _link_html(m) -> str:
+    """<a> for [label](url) on already-escaped text. A label that names a
+    different host than the target would hide where the link goes, so the
+    real URL is printed instead of linking the label."""
+    label, url = m.group(1), m.group(2)
+    if _label_host(label) not in (None, _url_host(url)):
+        return url
+    return '<a href="%s">%s</a>' % (url.replace('"', "&quot;"), label)
+
+
+def _md_to_html(text: str) -> str:
+    """Render the small markdown the agent writes (bold, italic, inline
+    code, fenced blocks, links; list lines stay literal dashes) as Telegram
+    HTML. Anything else is escaped, so model output can never inject
+    markup. Code is stashed before escaping so formatting chars inside it
+    stay literal."""
+    stashed: list[str] = []
+
+    def stash(html: str) -> str:
+        stashed.append(html)
+        return _STASH % (len(stashed) - 1)
+
+    def fence(m) -> str:
+        lang, body = m.group(1), _esc(m.group(2).strip("\n"))
+        if lang:
+            return stash(f'<pre><code class="language-{_esc(lang)}">'
+                         f"{body}</code></pre>")
+        return stash(f"<pre>{body}</pre>")
+
+    text = _FENCE_RE.sub(fence, text)
+    text = _CODE_RE.sub(lambda m: stash(f"<code>{_esc(m.group(1))}</code>"),
+                        text)
+    text = _esc(text)
+    # links are stashed like code, before bold/italic: style markers
+    # inside a label or URL stay literal and never break the anchor
+    text = _LINK_RE.sub(lambda m: stash(_link_html(m)), text)
+    text = _BOLD_RE.sub(
+        lambda m: "<b>%s</b>" % (m.group(1) or m.group(2)), text)
+    text = _ITALIC_RE.sub(
+        lambda m: "<i>%s</i>" % (m.group(1) or m.group(2)), text)
+    for i, html in enumerate(stashed):
+        text = text.replace(_STASH % i, html)
+    return text
+
+
+TG_LIMIT = 4096   # Telegram's hard per-message character cap
+MAX_CHUNKS = 10    # past this, end with a truncation note instead of flooding
+
+
+def _cap_chunks(sources: list[str]) -> list[str]:
+    """Cap the message count: a longer reply keeps its head and ends with
+    a note that the rest was dropped."""
+    if len(sources) <= MAX_CHUNKS:
+        return sources
+    dropped = len(sources) - MAX_CHUNKS + 1
+    note = (f"[truncated: reply too long, {dropped} more part(s) "
+            "not sent]")
+    return sources[:MAX_CHUNKS - 1] + [note]
+
+
+def _cap_sources(source: str) -> list[str]:
+    """Source chunks whose rendered HTML fits one message. Escaping and
+    reopened fences can expand markup past the cap even when the source
+    fit, so shrink the source proportionally and re-render until it fits."""
+    html = _md_to_html(source)
+    if len(html) <= TG_LIMIT or len(source) <= 1:
+        return [source]
+    keep = max(1, len(source) * TG_LIMIT // len(html) - 10)
+    parts = _split(source, limit=keep)
+    if len(parts) <= 1:
+        # one unbreakable line: hard-wrap the source; a cut fence renders
+        # its markers as literal backticks, which is fine
+        parts = [source[i:i + keep] for i in range(0, len(source), keep)]
+    out = []
+    for p in parts:
+        out.extend(_cap_sources(p))
+    return out
+
+
+def _rendered(text: str) -> list:
+    """(html, plain) pairs per message: the rich chunk and the same words
+    stripped, so a parse rejection can fall back without losing anything."""
+    text = text.replace("\x00", "")   # NUL breaks the API and the stash
+    out = []
+    sources = []
+    for source in _split(scrub_ids(text)):
+        sources.extend(_cap_sources(source))
+    for src in _cap_chunks(sources):
+        out.append((_md_to_html(src), _plain(src)))
+    return out
+
+
+def _rich(text: str) -> list[str]:
+    """HTML chunks, one per message; each fits Telegram's cap."""
+    return [html for html, _ in _rendered(text)]
+
+
+class NullTG:
+    """App-only mode: no Telegram. Same surface, every call is a no-op;
+    the app API (mirror) is the only front door."""
+
+    chat_id = 0
+
+    def __init__(self, *a, **k):
+        pass
+
+    async def setup(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def poll(self):
+        await asyncio.sleep(3600)
+        return []
+
+    async def send(self, text, reply_to=None, buttons=None):
+        return 0
+
+    async def send_document(self, path, caption=""):
+        pass
+
+    async def send_photo(self, path, caption="", *a, **k):
+        pass
+
+    async def send_album(self, paths, caption="", reply_to=None):
+        return True
+
+    async def react(self, message_id, emoji=""):
+        pass
+
+    async def answer_callback(self, callback_id, text=""):
+        pass
+
+    async def edit_message(self, message_id, text):
+        pass
+
+    async def typing(self):
+        pass
+
+    def typing_start(self):
+        pass
+
+    async def typing_stop(self):
+        pass
+
+    async def file_bytes(self, file_id):
+        raise OSError("no Telegram in app-only mode")

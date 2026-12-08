@@ -1,0 +1,237 @@
+"""Markdown-ish brief to PDF, fpdf2 only. Small files, clean layout.
+
+Layout: title bar, optional pick box, body sections with ## headings,
+pipe tables, numbered source list, footer. Helvetica core fonts keep the
+binary tiny and Termux-friendly (no font files needed).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+
+from fpdf import FPDF
+from fpdf.fonts import FontFace
+
+INK = (33, 37, 41)
+ACCENT = (21, 101, 192)
+MUTE = (108, 117, 125)
+BOX_BG = (232, 240, 254)
+
+
+class _Doc(FPDF):
+    def footer(self):
+        self.set_y(-12)
+        self.set_font("helvetica", "I", 8)
+        self.set_text_color(*MUTE)
+        self.cell(0, 8, f"solus - {time.strftime('%Y-%m-%d')} - page {self.page_no()}",
+                  align="C")
+
+
+def _mc(doc, *args, **kwargs):
+    kwargs.setdefault("new_x", "LMARGIN")
+    kwargs.setdefault("new_y", "NEXT")
+    kwargs.setdefault("markdown", True)   # render **bold** / __italic__
+    doc.multi_cell(*args, **kwargs)
+
+
+def _strip_md(text: str) -> str:
+    """Tables and fixed cells can't render markdown; strip the markers."""
+    return re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2),
+                  text)
+
+
+_SUBS = {
+    "\u2013": "-", "\u2014": " - ", "\u2012": "-", "\u2015": " - ",
+    "\u2018": "'", "\u2019": "'", "\u201a": ",", "\u201b": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2026": "...",
+    "\u2022": "-", "\u25cf": "-", "\u25aa": "-", "\u25e6": "-",
+    "\u2023": "-", "\u00a0": " ", "\u202f": " ", "\u2009": " ",
+    "\u200a": " ", "\u2002": " ", "\u2003": " ", "\u200b": "",
+    "\u200d": "", "\ufe0f": "", "\u20b9": "Rs ", "\u20ac": "EUR ",
+    "\u2192": "->", "\u2190": "<-", "\u21d2": "=>", "\u2194": "<->",
+    "\u2713": "OK", "\u2714": "OK", "\u2705": "OK", "\u2717": "x",
+    "\u2718": "x", "\u274c": "x", "\u2605": "*", "\u2606": "*",
+    "\u2212": "-", "\u00d7": "x", "\u2248": "~", "\u2264": "<=",
+    "\u2265": ">=", "\u2122": "(TM)", "\u2713": "OK",
+}
+
+
+def pdf_safe(text: str) -> str:
+    """The built-in PDF fonts only cover Latin-1: map the common
+    typographic and symbol characters (dashes, smart quotes, rupee sign,
+    bullets, arrows) to plain equivalents and drop anything else that the
+    font cannot draw, so one stray character never fails the whole file."""
+    out = []
+    for ch in text or "":
+        ch = _SUBS.get(ch, ch)
+        for c in ch:
+            if ord(c) < 256:
+                out.append(c)
+            # emoji and other scripts are dropped
+    return "".join(out)
+
+
+def build_pdf(title: str, body: str, out_path: str,
+              pick: str | None = None, sources: list[str] | None = None) -> str:
+    title = pdf_safe(title)
+    body = pdf_safe(body)
+    pick = pdf_safe(pick) if pick else pick
+    sources = [pdf_safe(x) for x in sources] if sources else sources
+    # the page footer must never leak into body text (copied from a PDF the
+    # worker read back)
+    body = re.sub(r"(?im)^.*\bsolus\s*-\s*\d{4}-\d{2}-\d{2}\s*-\s*page\s*\d+.*$\n?",
+                  "", body)
+    if sources:
+        # the sources list is rendered once, at the end: drop any
+        # "## Sources" section the body carries itself
+        body = re.sub(r"(?ims)^[ \t]*(?:#{1,4}\s*)?(?:\*\*|__)?\s*"
+                      r"(?:sources|references)\s*:?\s*(?:\*\*|__)?[ \t]*$"
+                      r".*?(?=^#{1,4}\s|\Z)", "", body).rstrip() + "\n"
+        # and per-entry source tags: the end section is the only place
+        body = re.sub(r"(?im)^\s*[-*]?\s*(?:sources?|source url|via)\s*:.*$",
+                      "", body)
+        body = re.sub(r"\s*[\(\[]\s*(?:sources?|via)\s*:[^)\]\n]*[\)\]]",
+                      "", body, flags=re.I)
+    doc = _Doc()
+    doc.set_auto_page_break(True, margin=18)
+    doc.add_page()
+
+    # title
+    doc.set_font("helvetica", "B", 18)
+    doc.set_text_color(*INK)
+    _mc(doc, 0, 9, title)
+    doc.ln(2)
+    doc.set_draw_color(*ACCENT)
+    doc.set_line_width(0.8)
+    doc.line(doc.l_margin, doc.get_y(), doc.w - doc.r_margin, doc.get_y())
+    doc.ln(5)
+    doc.set_draw_color(190, 190, 190)
+    doc.set_line_width(0.2)
+
+    if pick:
+        doc.set_fill_color(*BOX_BG)
+        doc.set_font("helvetica", "B", 11)
+        doc.set_text_color(*ACCENT)
+        _mc(doc, 0, 7, f"Pick: {pick}", fill=True)
+        doc.ln(4)
+
+    lines = body.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip()
+        if not line:
+            doc.ln(3)
+            i += 1
+            continue
+        if re.match(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", line):
+            doc.ln(2)
+            doc.set_draw_color(190, 190, 190)
+            doc.set_line_width(0.3)
+            doc.line(doc.l_margin, doc.get_y(), doc.w - doc.r_margin,
+                     doc.get_y())
+            doc.ln(4)
+            i += 1
+            continue
+        if line.lstrip().startswith("```"):
+            i += 1                      # fences are markers, not content
+            continue
+        hm = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        if hm:
+            level = len(hm.group(1))
+            size = {1: 15, 2: 13, 3: 11.5}.get(level, 10.5)
+            # keep the heading with its content: break first if less than
+            # heading + two body lines remain on this page
+            if doc.get_y() > doc.page_break_trigger - 24:
+                doc.add_page()
+            doc.ln(2 if level <= 2 else 1)
+            doc.set_font("helvetica", "B", size)
+            doc.set_text_color(*(INK if level <= 3 else MUTE))
+            _mc(doc, 0, 7 if level <= 2 else 6, hm.group(2))
+            i += 1
+            continue
+        if _is_table_start(lines, i):
+            i = _render_table(doc, lines, i)
+            continue
+        bm = re.match(r"^(\s*)[-*+]\s+(.*)", line)
+        if bm:
+            doc.set_font("helvetica", "", 10.5)
+            doc.set_text_color(*INK)
+            pad = " " * (2 + 3 * (len(bm.group(1).replace("\t", "  ")) // 2))
+            _mc(doc, 0, 5.5, f"{pad}-  {bm.group(2)}")
+            i += 1
+            continue
+        if line.lstrip().startswith(">"):
+            doc.set_font("helvetica", "I", 10.5)
+            doc.set_text_color(*MUTE)
+            _mc(doc, 0, 5.5, "  " + line.lstrip()[1:].strip())
+            i += 1
+            continue
+        m = re.match(r"^\d+[.)]\s+(.*)", line)
+        if m:
+            doc.set_font("helvetica", "", 10.5)
+            doc.set_text_color(*INK)
+            _mc(doc, 0, 5.5, f"  {line}")
+            i += 1
+            continue
+        doc.set_font("helvetica", "", 10.5)
+        doc.set_text_color(*INK)
+        _mc(doc, 0, 5.5, line)
+        i += 1
+
+    if sources:
+        if doc.get_y() > doc.page_break_trigger - 30:
+            doc.add_page()
+        doc.ln(3)
+        doc.set_font("helvetica", "B", 12)
+        doc.set_text_color(*INK)
+        _mc(doc, 0, 7, "Sources")
+        doc.set_font("helvetica", "", 9)
+        doc.set_text_color(*MUTE)
+        today = time.strftime("%Y-%m-%d")
+        for n, src in enumerate(sources, 1):
+            src = _strip_md(src).strip()
+            if "accessed" not in src.lower():
+                src = f"{src} (accessed {today})"
+            _mc(doc, 0, 5, f"{n}. {src}")
+
+    doc.output(out_path)
+    return out_path
+
+
+def _is_table_start(lines: list[str], i: int) -> bool:
+    if i + 1 >= len(lines):
+        return False
+    cur, nxt = lines[i].strip(), lines[i + 1].strip()
+    # leading/trailing pipes are optional in markdown tables
+    return "|" in cur and "|" in nxt and "-" in nxt \
+        and set(nxt) <= set("|-: ")
+
+
+def _render_table(doc, lines: list[str], i: int) -> int:
+    rows = []
+    while i < len(lines) and "|" in lines[i] and lines[i].strip():
+        cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+        if not set("".join(cells)) <= set("-: "):
+            rows.append(cells)
+        i += 1
+    if not rows:
+        return i
+    doc.set_font("helvetica", "", 9)
+    doc.set_text_color(*INK)
+    ncol = max(len(r) for r in rows)
+    rows = [r + [""] * (ncol - len(r)) for r in rows]
+    # width by content so cells wrap by phrase, not one word per line
+    widths = [max(8, min(45, max(len(r[c]) for r in rows)))
+              for c in range(ncol)]
+    with doc.table(
+            col_widths=widths,
+            first_row_as_headings=True,
+            headings_style=FontFace(emphasis="BOLD", fill_color=BOX_BG),
+            line_height=5.5) as table:
+        for row in rows:
+            tr = table.row()
+            for cell in row:
+                tr.cell(_strip_md(cell))
+    doc.ln(4)
+    return i

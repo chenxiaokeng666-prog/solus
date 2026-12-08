@@ -1,0 +1,2006 @@
+"""App <-> agent HTTP API (docs/APP_INTERFACE.md v1).
+
+A small loopback server on stdlib asyncio, no new deps. The app is a second
+front door to the same agent loop. Replies reach the app through a sqlite
+outbox with a seq number, so nothing is lost while the app is closed: the
+app reconnects to /v1/events?since=<seq> and replays what it missed.
+
+The module never imports agent.py. The agent hands it:
+  on_message(item: dict)            async or sync, same shape the Telegram
+                                    poller queues (text, message_id, ...)
+  on_approval(id: str, yes: bool)   async or sync, returns True when the id
+                                    was pending, False when unknown
+  out_dir                           folder GET /v1/file/<name> serves from
+
+Wiring (one line in agent.py): `appapi.register(self)`, then run
+`await self.appapi.serve()` as one of the run loops, and call
+`self.appapi.emit("reply", text=...)` next to each Telegram send.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import time
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import buildinfo
+from .visible import scrub_ids
+
+VERSION = "1"
+HOST = "127.0.0.1"
+PORT = 8787
+
+EVENT_TYPES = ("reply", "react", "file", "approval", "progress", "proactive",
+               "turn_start", "turn_end", "tool_call", "stop", "paused",
+               "delta", "approval_resolved", "reasoning", "memory_file",
+               "boundary", "queued")
+MAX_ATTACHMENT = 50 * 1024 * 1024       # agent-side cap per attachment
+MAX_BODY = 4 * MAX_ATTACHMENT           # whole request, base64 included
+MAX_TEXT = 100_000
+MAX_HEADER = 16 * 1024
+MAX_OUTBOX = 5000                       # rows kept for replay
+MAX_REASONING = 200                     # own ring: never evicts approvals
+LOCK_TRIES = 5
+LOCK_SECONDS = 60.0
+KEEPALIVE = 15.0
+
+SCHEMA_SQL = [
+    """CREATE TABLE IF NOT EXISTS app_outbox (
+         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+         type TEXT NOT NULL,
+         payload TEXT NOT NULL,
+         ts REAL NOT NULL)""",
+    # Permanent chat log for the app's history screen. Unlike app_outbox
+    # (a replay buffer, pruned) this keeps every message until the owner
+    # clears the chat. role is "user" or "agent".
+    """CREATE TABLE IF NOT EXISTS app_history (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         role TEXT NOT NULL,
+         type TEXT NOT NULL,
+         text TEXT,
+         extra TEXT,
+         ts REAL NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS idx_app_history_ts ON app_history(ts)",
+    # Full-text index over the chat log for /v1/history/search. External
+    # content, kept in step by the two triggers; rows written before it
+    # existed are backfilled by a rebuild at startup. It indexes the same
+    # stored, id-scrubbed text /v1/history serves, so a search hit can
+    # never show more than the history screen would.
+    """CREATE VIRTUAL TABLE IF NOT EXISTS app_history_fts USING fts5(
+         text, content='app_history', content_rowid='id')""",
+    """CREATE TRIGGER IF NOT EXISTS app_history_fts_ai
+         AFTER INSERT ON app_history BEGIN
+         INSERT INTO app_history_fts(rowid, text) VALUES (new.id, new.text);
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS app_history_fts_ad
+         AFTER DELETE ON app_history BEGIN
+         INSERT INTO app_history_fts(app_history_fts, rowid, text)
+           VALUES ('delete', old.id, old.text);
+       END""",
+]
+HISTORY_TYPES = ("reply", "file", "proactive", "boundary")
+HISTORY_DEFAULT = 50
+HISTORY_MAX = 200
+
+
+def schema() -> list:
+    """Tables this module owns (interface contract in docs/PLAN.md)."""
+    return list(SCHEMA_SQL)
+
+
+def tools() -> list:
+    """No model-facing tools: the app talks to the agent over HTTP."""
+    return []
+
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._ -]")
+
+
+def safe_name(name) -> str:
+    """A bare file name: no path parts, no odd chars, never empty."""
+    name = os.path.basename(str(name or "").replace("\\", "/"))
+    name = _SAFE_NAME.sub("_", name).strip(" .")[:120]
+    return name or "file"
+
+
+def load_token(data_dir: str) -> str:
+    """Read the bearer token, creating a random one (mode 0600) on first run."""
+    path = os.path.join(data_dir, "app_token")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    os.makedirs(data_dir, exist_ok=True)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    return tok
+
+
+class _Bad(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+        self.msg = msg
+
+
+def _redact_deep(v):
+    """Secrets hidden in every string of an event, nested or not."""
+    from .redact import redact
+    if isinstance(v, str):
+        return redact(v) if len(v) >= 8 else v
+    if isinstance(v, dict):
+        return {k: _redact_deep(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_redact_deep(x) for x in v]
+    return v
+
+
+def _strict_id(raw) -> int:
+    """A whole-number id: not a bool, float or numeric string."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise _Bad(400, "missing id")
+    return raw
+
+
+_REASONS = {200: "OK", 202: "Accepted", 400: "Bad Request", 409: "Conflict",
+            401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+            405: "Method Not Allowed", 409: "Conflict", 408: "Request Timeout",
+            413: "Payload Too Large", 429: "Too Many Requests", 502: "Bad Gateway",
+            500: "Internal Server Error"}
+
+
+class AppAPI:
+    def __init__(self, store, data_dir: str, on_message, on_approval=None,
+                 on_control=None, on_tool=None, on_provider=None,
+                 on_goal=None, on_mcp=None,
+                 on_mcp_approve=None, on_approval_pending=None,
+                 on_models=None,
+                 on_diag=None,
+                 on_session_resume=None, on_session_resumed=None, on_side=None, on_model_config=None, on_provider_models=None,
+                 token: str | None = None, out_dir: str | None = None,
+                 host: str = HOST, port: int = PORT, now=time.time):
+        self.store = store
+        self.data_dir = data_dir
+        self.out_dir = out_dir or os.path.join(data_dir, "out")
+        self.in_dir = os.path.join(data_dir, "in")
+        self.on_message = on_message
+        self.on_approval = on_approval
+        self.on_approval_pending = on_approval_pending
+        self.on_models = on_models
+        self.on_control = on_control
+        self.reply_meta = None
+        self.on_tool = on_tool
+        self.on_provider = on_provider
+        self.on_goal = on_goal
+        self.on_mcp = on_mcp
+        self.on_mcp_approve = on_mcp_approve
+        self.on_diag = on_diag
+        self.on_side = on_side
+        self.on_model_config = on_model_config
+        self.on_provider_models = on_provider_models
+        self.on_session_resume = on_session_resume
+        self.on_session_resumed = on_session_resumed
+        self.token = token or load_token(data_dir)
+        self.host = host
+        self.port = port
+        self._now = now
+        self._fails: dict = {}          # peer ip -> (count, locked_until)
+        self._server = None
+        self._loop = None
+        self._wake = None
+        self._stopping = False
+        for stmt in SCHEMA_SQL:
+            self.store.db.execute(stmt)
+        # backfill the index for history written before it existed
+        self.store.db.execute(
+            "INSERT INTO app_history_fts(app_history_fts) VALUES('rebuild')")
+        self.store.db.commit()
+
+    # ---- outbox ----
+
+    def emit(self, type_: str, **fields) -> int:
+        """Append an event and wake any open stream. Returns its seq.
+        Safe to call from any thread. Text is scrubbed of internal ids."""
+        if type_ not in EVENT_TYPES:
+            raise ValueError(f"unknown event type {type_!r}")
+        body = {k: v for k, v in fields.items() if v is not None}
+        if type_ == "reply" and not (body.get("text") or "").strip() \
+                and not any(body.get(k) for k in (
+                    "files", "attachments", "file", "path", "name")):
+            return 0                  # an empty bubble is never sent or kept
+        if type_ == "tool_call" and "ok" in fields and fields["ok"] is None:
+            body["ok"] = None         # a started event: ok:null until done
+        body = _redact_deep(body)       # no secret leaves in any field
+        if isinstance(body.get("text"), str):
+            body["text"] = scrub_ids(body["text"])
+        if type_ == "reply" and getattr(self, "reply_meta", None):
+            try:
+                for k, v in (self.reply_meta() or {}).items():
+                    body.setdefault(k, scrub_ids(v) if isinstance(v, str)
+                                    else v)
+            except Exception:
+                pass          # usage info never blocks a reply
+        cur = self.store.db.execute(
+            "INSERT INTO app_outbox(type, payload, ts) VALUES (?,?,?)",
+            (type_, json.dumps(body, ensure_ascii=False), self._now()))
+        seq = cur.lastrowid
+        if type_ in HISTORY_TYPES:
+            extra = {k: v for k, v in body.items() if k != "text"}
+            self.store.db.execute(
+                "INSERT INTO app_history(role, type, text, extra, ts)"
+                " VALUES ('agent',?,?,?,?)",
+                (type_, body.get("text"),
+                 json.dumps(extra, ensure_ascii=False) if extra else None,
+                 self._now()))
+        self.store.db.execute(
+            "DELETE FROM app_outbox WHERE seq <= ? AND type != 'boundary'",
+            (seq - MAX_OUTBOX,))
+        if type_ == "reasoning":
+            self.store.db.execute(
+                "DELETE FROM app_outbox WHERE type='reasoning' AND seq <= "
+                "(SELECT seq FROM app_outbox WHERE type='reasoning' "
+                "ORDER BY seq DESC LIMIT 1 OFFSET ?)", (MAX_REASONING,))
+        self.store.db.commit()
+        self._poke()
+        return seq
+
+    def store_dir(self) -> str:
+        return self.data_dir
+
+    def history_id_of(self, message_id) -> int | None:
+        """History id of the owner's app message the agent knows by its
+        negative origin id, so a reaction can name the bubble it is on."""
+        return (self.__dict__.get("_origin_hist") or {}).get(message_id)
+
+    def record_user(self, text: str, attachments=None) -> int:
+        """Log an owner message for /v1/history (app or Telegram)."""
+        extra = None
+        if attachments:
+            extra = json.dumps(
+                {"attachments": [{"name": a.get("name"), "mime": a.get("mime")}
+                                 for a in attachments]}, ensure_ascii=False)
+        cur = self.store.db.execute(
+            "INSERT INTO app_history(role, type, text, extra, ts)"
+            " VALUES ('user','message',?,?,?)",
+            (scrub_ids(text) if text else text, extra, self._now()))
+        self.store.db.commit()
+        return cur.lastrowid
+
+    @staticmethod
+    def _history_msg(r) -> dict:
+        m = {"id": r[0], "role": r[1], "type": r[2], "ts": r[5]}
+        if r[3] is not None:
+            m["text"] = r[3]
+        if r[4]:
+            try:
+                m.update(json.loads(r[4]))
+            except ValueError:
+                pass
+        m["id"], m["role"], m["type"] = r[0], r[1], r[2]
+        return m
+
+    def history(self, before: int | None = None,
+                limit: int = HISTORY_DEFAULT) -> dict:
+        """One page of the chat, newest page first when before is None.
+        Messages inside a page are oldest to newest. Page back by passing
+        the page's oldest_id as before."""
+        limit = max(1, min(int(limit), HISTORY_MAX))
+        if before is None:
+            rows = self.store.db.execute(
+                "SELECT id, role, type, text, extra, ts FROM app_history"
+                " ORDER BY id DESC LIMIT ?", (limit + 1,)).fetchall()
+        else:
+            rows = self.store.db.execute(
+                "SELECT id, role, type, text, extra, ts FROM app_history"
+                " WHERE id < ? ORDER BY id DESC LIMIT ?",
+                (int(before), limit + 1)).fetchall()
+        more = len(rows) > limit
+        msgs = [self._history_msg(r) for r in rows[:limit][::-1]]
+        return {"ok": True, "messages": msgs, "has_more": more,
+                "oldest_id": msgs[0]["id"] if msgs else None,
+                "last_seq": self.last_seq()}
+
+    def search(self, q: str, before: int | None = None,
+               limit: int = HISTORY_DEFAULT) -> dict:
+        """Full-text search over the whole chat log, newest hit first.
+        Every word must match (AND). Same stored, id-scrubbed text as
+        /v1/history; page back by passing the page's oldest_id as before."""
+        limit = max(1, min(int(limit), HISTORY_MAX))
+        match = " ".join('"' + t.replace('"', '""') + '"'
+                         for t in q.split())
+        if not match:
+            raise _Bad(400, "missing q")
+        sql = ("SELECT h.id, h.role, h.type, h.text, h.extra, h.ts"
+               " FROM app_history_fts JOIN app_history h"
+               " ON h.id = app_history_fts.rowid"
+               " WHERE app_history_fts MATCH ?")
+        args: list = [match]
+        if before is not None:
+            sql += " AND h.id < ?"
+            args.append(int(before))
+        sql += " ORDER BY h.id DESC LIMIT ?"
+        args.append(limit + 1)
+        rows = self.store.db.execute(sql, args).fetchall()
+        more = len(rows) > limit
+        msgs = [self._history_msg(r) for r in rows[:limit]]
+        return {"ok": True, "q": q, "messages": msgs, "has_more": more,
+                "oldest_id": msgs[-1]["id"] if msgs else None}
+
+    def last_seq(self) -> int:
+        r = self.store.db.execute(
+            "SELECT COALESCE(MAX(seq),0) FROM app_outbox").fetchone()
+        return int(r[0])
+
+    _RAW = "SELECT id, role, type, text, extra, ts FROM app_history"
+
+    def delete_history(self, msg_id: int) -> dict:
+        """Remove one message. The removed row comes back so the app can
+        offer undo (POST /v1/history/restore). The search index follows
+        through the delete trigger."""
+        rows = self.store.db.execute(
+            self._RAW + " WHERE id = ?", (int(msg_id),)).fetchall()
+        if not rows:
+            raise _Bad(404, "no such message")
+        self.store.db.execute("DELETE FROM app_history WHERE id = ?",
+                              (int(msg_id),))
+        self.store.db.commit()
+        return {"ok": True, "removed": [self._history_msg(r) for r in rows]}
+
+    def delete_history_day(self, day: str) -> dict:
+        """Remove every message of one local day (YYYY-MM-DD)."""
+        import datetime as _dt
+        try:
+            naive = _dt.datetime.strptime(day, "%Y-%m-%d")
+        except Exception:
+            raise _Bad(400, "bad day, use YYYY-MM-DD")
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(getattr(self, "tz", None) or "Asia/Calcutta")
+        except Exception:
+            # no tz database on this box (minimal image): the process's own
+            # local zone
+            tz = naive.astimezone().tzinfo
+        d0 = naive.replace(tzinfo=tz)
+        lo = d0.timestamp()
+        hi = (d0 + _dt.timedelta(days=1)).timestamp()
+        rows = self.store.db.execute(
+            self._RAW + " WHERE ts >= ? AND ts < ? ORDER BY id",
+            (lo, hi)).fetchall()
+        self.store.db.execute(
+            "DELETE FROM app_history WHERE ts >= ? AND ts < ?", (lo, hi))
+        self.store.db.commit()
+        return {"ok": True, "removed": [self._history_msg(r) for r in rows]}
+
+    def restore_history(self, msgs) -> dict:
+        """Put back messages a delete returned, with their old ids, so the
+        order is unchanged. Rows whose id exists again are skipped."""
+        if not isinstance(msgs, list) or len(msgs) > 2000:
+            raise _Bad(400, "messages must be a list")
+        n = 0
+        for m in msgs:
+            if not isinstance(m, dict):
+                raise _Bad(400, "bad message")
+            try:
+                mid, ts = int(m["id"]), float(m["ts"])
+                role, typ = str(m["role"]), str(m["type"])
+            except (KeyError, ValueError, TypeError):
+                raise _Bad(400, "bad message")
+            if role not in ("user", "agent") or typ not in (
+                    "message",) + HISTORY_TYPES:
+                raise _Bad(400, "bad message")
+            extra = {k: v for k, v in m.items()
+                     if k not in ("id", "role", "type", "ts", "text")}
+            cur = self.store.db.execute(
+                "INSERT OR IGNORE INTO app_history(id, role, type, text,"
+                " extra, ts) VALUES (?,?,?,?,?,?)",
+                (mid, role, typ, m.get("text"),
+                 json.dumps(extra, ensure_ascii=False) if extra else None,
+                 ts))
+            n += cur.rowcount
+        self.store.db.commit()
+        return {"ok": True, "restored": n}
+
+    def clear_history(self) -> None:
+        self.store.db.execute("DELETE FROM app_history")
+        self.store.db.commit()
+
+    def _reload_chat_log(self, live: str = "chat") -> None:
+        """After a session resume the app's history screen must show the
+        resumed chat: app_history is rebuilt from the live store session
+        (same scrubbed text rule as record_user/emit)."""
+        rows = self.store.db.execute(
+            "SELECT role, content, ts FROM (SELECT * FROM messages"
+            " WHERE session=? ORDER BY id DESC LIMIT 2000) ORDER BY id",
+            (live,)).fetchall()
+        with self.store.db:
+            self.store.db.execute("DELETE FROM app_history")
+            for r in rows:
+                role, content, ts = r[0], r[1], r[2]
+                if not isinstance(content, str):
+                    try:     # vision turns store a JSON parts list
+                        content = " ".join(
+                            part.get("text", "") for part in
+                            json.loads(content)
+                            if isinstance(part, dict)
+                            and part.get("type") == "text")
+                    except (ValueError, AttributeError):
+                        continue
+                if not content.strip():
+                    continue
+                if role == "user":
+                    self.store.db.execute(
+                        "INSERT INTO app_history(role, type, text, extra,"
+                        " ts) VALUES ('user','message',?,NULL,?)",
+                        (scrub_ids(content), ts))
+                elif role == "assistant":
+                    self.store.db.execute(
+                        "INSERT INTO app_history(role, type, text, extra,"
+                        " ts) VALUES ('agent','reply',?,NULL,?)",
+                        (scrub_ids(content), ts))
+
+    def _poke(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._set_wake()
+        else:
+            loop.call_soon_threadsafe(self._set_wake)
+
+    def _set_wake(self) -> None:
+        ev = self._wake
+        self._wake = asyncio.Event()
+        if ev is not None:
+            ev.set()
+
+    def events_since(self, since: int, limit: int = 500) -> list:
+        rows = self.store.db.execute(
+            "SELECT seq, type, payload, ts FROM app_outbox WHERE seq > ? "
+            "ORDER BY seq LIMIT ?", (int(since), limit)).fetchall()
+        out = []
+        for r in rows:
+            ev = {"seq": r[0], "type": r[1]}
+            try:
+                ev.update(json.loads(r[2]))
+            except ValueError:
+                pass
+            ev["seq"], ev["type"] = r[0], r[1]
+            ev["ts"] = float(r[3] or 0)       # when the event was queued
+            out.append(ev)
+        return out
+
+    # ---- lifecycle ----
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        os.makedirs(self.in_dir, exist_ok=True)
+        os.makedirs(self.out_dir, exist_ok=True)
+        self._server = await asyncio.start_server(
+            self._client, self.host, self.port)
+        if self.port == 0:
+            self.port = self._server.sockets[0].getsockname()[1]
+
+    async def serve(self) -> None:
+        """Run until cancelled or stop() (fits the agent's loop list)."""
+        if self._server is None:
+            await self.start()
+        try:
+            while not self._stopping:
+                await asyncio.sleep(0.5)
+        finally:
+            await self.stop()
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._server is not None:
+            self._server.close()
+            self._set_wake()
+            self._server = None
+
+    # ---- auth ----
+
+    def _locked(self, peer: str) -> bool:
+        _, until = self._fails.get(peer, (0, 0.0))
+        return until > self._now()
+
+    def _auth(self, peer: str, header: str) -> None:
+        got = header[7:].strip() if header[:7].lower() == "bearer " else ""
+        # the right token always gets in and clears the count: the lockout
+        # is for guessers, never for the app's own boot-time calls
+        if hmac.compare_digest(got.encode(), self.token.encode()):
+            self._fails.pop(peer, None)
+            return
+        if self._locked(peer):
+            raise _Bad(429, "locked out, try later")
+        if not got:
+            raise _Bad(401, "bad token")   # no token sent is not a guess
+        n, until = self._fails.get(peer, (0, 0.0))
+        if until and until <= self._now():
+            n = 0                       # an expired lockout starts fresh
+        n += 1
+        until = self._now() + LOCK_SECONDS if n >= LOCK_TRIES else 0.0
+        self._fails[peer] = (n, until)
+        raise _Bad(401, "bad token")
+
+    # ---- http ----
+
+    async def _client(self, reader, writer) -> None:
+        peer = (writer.get_extra_info("peername") or ("?",))[0]
+        try:
+            try:
+                method, target, headers, body = await asyncio.wait_for(
+                    self._read_request(reader), 30)
+            except asyncio.TimeoutError:
+                raise _Bad(408, "timeout")
+            if "origin" in headers:
+                raise _Bad(403, "browser origin refused")
+            url = urlsplit(target)
+            self._auth(peer, headers.get("authorization", ""))
+            await self._route(method, url, headers, body, writer)
+        except _Bad as e:
+            try:
+                await self._json(writer, e.status,
+                                 {"ok": False, "error": e.msg})
+            except Exception:
+                pass
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        except Exception:
+            try:
+                await self._json(writer, 500,
+                                 {"ok": False, "error": "internal error"})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _read_request(self, reader):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = await reader.read(4096)
+            if not chunk:
+                raise ConnectionError("closed")
+            head += chunk
+            if b"\r\n\r\n" not in head and len(head) > MAX_HEADER:
+                raise _Bad(400, "headers too large")
+        raw, _, rest = head.partition(b"\r\n\r\n")
+        lines = raw.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) != 3:
+            raise _Bad(400, "bad request line")
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        try:
+            n = int(headers.get("content-length", "0") or 0)
+        except ValueError:
+            raise _Bad(400, "bad content-length")
+        if n < 0 or n > MAX_BODY:
+            raise _Bad(413, "too large")
+        while len(rest) < n:
+            chunk = await reader.read(min(65536, n - len(rest)))
+            if not chunk:
+                raise ConnectionError("closed")
+            rest += chunk
+        return parts[0].upper(), parts[1], headers, rest[:n]
+
+    async def _json(self, writer, status: int, obj) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        await self._send(writer, status, "application/json", data)
+
+    async def _send(self, writer, status: int, ctype: str, data: bytes,
+                    extra: str = "") -> None:
+        head = (f"HTTP/1.1 {status} {_REASONS.get(status, 'Error')}\r\n"
+                f"Content-Type: {ctype}\r\nContent-Length: {len(data)}\r\n"
+                f"Cache-Control: no-store\r\nConnection: close\r\n"
+                f"{extra}\r\n")
+        writer.write(head.encode() + data)
+        await writer.drain()
+
+    def _parse_json(self, body: bytes) -> dict:
+        try:
+            obj = json.loads(body.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            raise _Bad(400, "bad json")
+        if not isinstance(obj, dict):
+            raise _Bad(400, "json object expected")
+        return obj
+
+    async def _route(self, method, url, headers, body, writer) -> None:
+        path = url.path
+        if path == "/v1/health" and method == "GET":
+            extra = {}
+            if self.on_control is not None:
+                try:
+                    r = self.on_control("status")
+                    extra = (await r if asyncio.iscoroutine(r) else r) or {}
+                except Exception:
+                    extra = {}
+            return await self._json(
+                writer, 200, {"ok": True, "version": VERSION,
+                         "build": buildinfo.sha(), **extra})
+        if path == "/v1/usage" and method == "GET":
+            from . import usage
+            try:
+                days = int(parse_qs(url.query).get("days", ["7"])[0])
+            except ValueError:
+                raise _Bad(400, "bad days")
+            return await self._json(writer, 200, usage.summary(self.store, days))
+        if path == "/v1/usage/budget" and method in ("GET", "POST"):
+            from . import usage
+            if method == "POST":
+                d = self._parse_json(body)
+                try:
+                    usage.set_budget(self.store, d.get("usd"), d.get("tokens"))
+                except ValueError as e:
+                    raise _Bad(400, str(e))
+            return await self._json(writer, 200, {
+                "budget": usage.get_budget(self.store),
+                "paused": usage.over_budget(self.store)})
+        if path in ("/v1/status", "/v1/doctor", "/v1/diagnostics") \
+                and method == "GET":
+            if self.on_diag is None:
+                raise _Bad(404, "diagnostics not available")
+            r = self.on_diag(path[len("/v1/"):])
+            if asyncio.iscoroutine(r):
+                r = await r
+            return await self._json(writer, 200, r)
+        if path == "/v1/message" and method == "POST":
+            return await self._message(writer, self._parse_json(body))
+        if path == "/v1/approval/pending" and method == "GET":
+            return await self._approval_pending(writer)
+        if path == "/v1/approval" and method == "POST":
+            return await self._approval(writer, self._parse_json(body))
+        if path == "/v1/events" and method == "GET":
+            q = parse_qs(url.query)
+            raw = (q.get("since") or [headers.get("last-event-id", "0")])[0]
+            try:
+                since = max(0, int(raw))
+            except ValueError:
+                raise _Bad(400, "bad since")
+            return await self._stream(writer, since)
+        if path.startswith("/v1/file/") and method == "GET":
+            return await self._file(writer, path[len("/v1/file/"):])
+        if path == "/v1/history" and method == "GET":
+            q = parse_qs(url.query)
+            try:
+                before = q.get("before", [None])[0]
+                before = None if before in (None, "") else int(before)
+                limit = int(q.get("limit", [HISTORY_DEFAULT])[0])
+            except ValueError:
+                raise _Bad(400, "bad before or limit")
+            return await self._json(writer, 200, self.history(before, limit))
+        if path.startswith("/v1/history/") and method == "DELETE":
+            try:
+                hid = int(path[len("/v1/history/"):])
+            except ValueError:
+                hid = None
+            if hid is not None:
+                return await self._json(writer, 200,
+                                        self.delete_history(hid))
+        if path == "/v1/history" and method == "DELETE":
+            day = parse_qs(url.query).get("day", [""])[0]
+            if not day:
+                raise _Bad(400, "missing day")
+            return await self._json(writer, 200,
+                                    self.delete_history_day(day))
+        if path == "/v1/history/restore" and method == "POST":
+            return await self._json(writer, 200, self.restore_history(
+                self._parse_json(body).get("messages")))
+        if path == "/v1/history/search" and method == "GET":
+            q = parse_qs(url.query)
+            term = (q.get("q", [""])[0] or "").strip()
+            if not term:
+                raise _Bad(400, "missing q")
+            try:
+                before = q.get("before", [None])[0]
+                before = None if before in (None, "") else int(before)
+                limit = int(q.get("limit", [HISTORY_DEFAULT])[0])
+            except ValueError:
+                raise _Bad(400, "bad before or limit")
+            return await self._json(
+                writer, 200, self.search(term, before, limit))
+        if path == "/v1/secret":
+            from . import secrets as _sec
+            if method == "GET":
+                return await self._json(writer, 200,
+                                        {"secrets": _sec.listing()})
+            if method == "POST":
+                obj = self._parse_json(body)
+                try:
+                    _sec.save(str(obj.get("name", "")),
+                              obj.get("value"), obj.get("hosts") or [])
+                except _sec.SecretError as e:
+                    raise _Bad(400, str(e))
+                return await self._json(writer, 200, {"ok": True})
+            if method == "DELETE":
+                nm = parse_qs(url.query).get("name", [""])[0]
+                return await self._json(
+                    writer, 200, {"ok": _sec.delete(nm)})
+            raise _Bad(405, "method not allowed")
+        if path == "/v1/goal" and method == "GET":
+            return await self._goal(writer, "list", None)
+        if path == "/v1/goal" and method == "POST":
+            return await self._goal(writer, "add", self._parse_json(body))
+        if path == "/v1/goal" and method == "DELETE":
+            q = parse_qs(url.query)
+            raw = q.get("id", [None])[0]
+            if raw is None and body:
+                raw = self._parse_json(body).get("id")
+            # strict whole-number id: "3.0", true and "x" are all bad
+            if isinstance(raw, bool) or not re.fullmatch(
+                    r"[0-9]+", str(raw if raw is not None else "")):
+                raise _Bad(400, "bad id")
+            return await self._goal(writer, "stop", {"id": int(str(raw))})
+        if path == "/v1/memory" and method == "GET":
+            q = parse_qs(url.query)
+            try:
+                limit = int(q.get("limit", ["50"])[0])
+                before = q.get("before", [None])[0]
+                before = None if before in (None, "") else int(before)
+            except ValueError:
+                raise _Bad(400, "bad before or limit")
+            kind = q.get("kind", [None])[0] or None
+            term = q.get("q", [None])[0] or None
+            return await self._json(writer, 200, {
+                "ok": True,
+                "memories": self.store.memory_list(
+                    kind=kind, query=term, limit=limit, before=before)})
+        if path == "/v1/memory/files" and method == "GET":
+            from . import memfiles
+            d = self.store_dir()
+            return await self._json(writer, 200, {
+                "ok": True,
+                "files": [memfiles.info(d, k) for k in memfiles.FILES],
+                "settings": memfiles.settings(self.store)})
+        if path == "/v1/memory/files" and method in ("PUT", "POST"):
+            from . import memfiles
+            obj = self._parse_json(body)
+            st = obj.get("settings")
+            if not isinstance(st, dict):
+                raise _Bad(400, "want settings")
+            try:
+                cur = memfiles.set_settings(self.store, **st)
+            except memfiles.MemFileError as e:
+                raise _Bad(400, str(e))
+            return await self._json(writer, 200, {"ok": True,
+                                                  "settings": cur})
+        mf = re.fullmatch(r"/v1/memory/file/([A-Za-z]+)(?:\.md)?", path)
+        if mf:
+            from . import memfiles
+            key = mf.group(1).lower()
+            if key not in memfiles.FILES:
+                raise _Bad(404, "file is soul, user or memory")
+            d = self.store_dir()
+            if method == "GET":
+                i = memfiles.info(d, key)
+                return await self._json(writer, 200, {
+                    "ok": True, "text": i["text"], "limit": i["max_chars"],
+                    "used": i["chars"], "mtime": i["mtime"],
+                    "name": i["name"]})
+            if method not in ("POST", "PUT"):
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            text = obj.get("text")
+            if not isinstance(text, str):
+                raise _Bad(400, "missing text")
+            base = obj.get("base_mtime")
+            if base is not None and (isinstance(base, bool) or not
+                                     isinstance(base, (int, float))):
+                raise _Bad(400, "base_mtime is a number")
+            lim = memfiles.MAX_CHARS[key]
+            used = len(memfiles.clean(text))
+            from .tools import looks_secret as _ls
+            from .redact import redact as _red
+            if _ls(text) or _red(text) != text:
+                return await self._json(writer, 400, {
+                    "ok": False, "error": "never store secrets in memory "
+                    "files; use the key screens", "limit": lim,
+                    "used": used})
+            if used > lim:
+                return await self._json(writer, 413, {
+                    "ok": False, "error": f"{memfiles.FILES[key]} holds at "
+                    f"most {lim} characters", "limit": lim, "used": used})
+            try:
+                out = memfiles.write(d, key, text, base)
+            except memfiles.MemFileError as e:
+                code = 409 if "changed since" in str(e) else 400
+                return await self._json(writer, code, {
+                    "ok": False, "error": str(e), "limit": lim,
+                    "used": used})
+            self.store.audit_add("app", "memory_file", key)
+            return await self._json(writer, 200, {
+                "ok": True, "text": out["text"], "limit": out["max_chars"],
+                "used": out["chars"], "mtime": out["mtime"]})
+        if path == "/v1/summary/versions" and method == "GET":
+            return await self._json(writer, 200, {
+                "ok": True,
+                "versions": self.store.summary_versions("chat", 50)})
+        if path == "/v1/summary/restore" and method == "POST":
+            obj = self._parse_json(body)
+            vid = _strict_id(obj.get("id"))
+            if not self.store.summary_restore(vid):
+                raise _Bad(404, "no such summary version")
+            self.store.audit_add("app", "summary_restore", f"id={vid}")
+            return await self._json(writer, 200, {"ok": True})
+        if path == "/v1/summary/rebuild" and method == "POST":
+            return await self._control(writer, "rebuild_summary")
+        if path == "/v1/commitments" and method == "GET":
+            st = parse_qs(url.query).get("status", ["open"])[0]
+            try:
+                rows = self.store.commitments(st)
+            except ValueError:
+                raise _Bad(400, "status is open, done, cancelled or all")
+            return await self._json(writer, 200, {
+                "ok": True, "commitments": rows})
+        if path == "/v1/commitments/status" and method == "POST":
+            obj = self._parse_json(body)
+            cid = _strict_id(obj.get("id"))
+            st = obj.get("status")
+            if not isinstance(st, str) or st not in self.store.COMMIT_STATUS:
+                raise _Bad(400, "status is open, done or cancelled")
+            out = self.store.commitment_set(cid, st)
+            if out is None:
+                raise _Bad(404, "no such commitment")
+            self.store.audit_add("app", "commitment", f"id={cid} {st}")
+            return await self._json(writer, 200, {"ok": True,
+                                                  "commitment": out})
+        if path.startswith("/v1/import"):
+            return await self._import(method, path, url, writer, body)
+        if path == "/v1/memory/probe" and method == "GET":
+            try:
+                last = json.loads(self.store.kv_get("paraphrase_probe", "{}"))
+            except ValueError:
+                last = {}
+            return await self._json(writer, 200, {"ok": True, "last": last})
+        if path == "/v1/audit/secrets" and method == "POST":
+            obj = self._parse_json(body)
+            sc = obj.get("scrub", False)
+            if not isinstance(sc, bool):
+                raise _Bad(400, "scrub must be a boolean")
+            from . import audit
+            out = audit.secret_audit(self.store, scrub=sc)
+            self.store.audit_add("app", "secret_audit",
+                                 f"found={sum(out['found'].values())} "
+                                 f"scrubbed={out['scrubbed']}")
+            return await self._json(writer, 200, {"ok": True, **out})
+        if path == "/v1/constraints" and method == "GET":
+            return await self._json(writer, 200, {
+                "ok": True, "constraints": self.store.constraints()})
+        if path == "/v1/constraints" and method == "POST":
+            obj = self._parse_json(body)
+            text = obj.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise _Bad(400, "missing text")
+            try:
+                out = self.store.constraint_add(text, "owner")
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            self.store.audit_add("app", "constraint_add", f"id={out['id']}")
+            return await self._json(writer, 200, {"ok": True,
+                                                  "constraint": out})
+        if path == "/v1/constraints/remove" and method == "POST":
+            obj = self._parse_json(body)
+            cid = _strict_id(obj.get("id"))
+            if not self.store.constraint_remove(cid, owner=True):
+                raise _Bad(404, "no such constraint")
+            self.store.audit_add("app", "constraint_remove", f"id={cid}")
+            return await self._json(writer, 200, {"ok": True})
+        if path == "/v1/memory/edit" and method == "POST":
+            obj = self._parse_json(body)
+            mid = _strict_id(obj.get("id"))
+            text = obj.get("text")
+            kind = obj.get("kind")
+            status = obj.get("status")
+            for v in (text, kind, status):
+                if v is not None and not isinstance(v, str):
+                    raise _Bad(400, "text, kind and status must be strings")
+            try:
+                out = self.store.memory_edit(
+                    mid, text=text, kind=kind, status=status)
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            if out is None:
+                raise _Bad(404, "no such memory")
+            self.store.audit_add("app", "memory_edit", f"id={mid}")
+            return await self._json(writer, 200, out)
+        if path == "/v1/memory/pin" and method == "POST":
+            obj = self._parse_json(body)
+            mid = _strict_id(obj.get("id"))
+            pinned = obj.get("pinned", True)
+            if not isinstance(pinned, bool):
+                raise _Bad(400, "pinned must be a boolean")
+            out = self.store.memory_pin(mid, pinned)
+            if out is None:
+                raise _Bad(404, "no such memory")
+            return await self._json(writer, 200, out)
+        if path == "/v1/memory" and method == "DELETE":
+            raw = parse_qs(url.query).get("id", [""])[0]
+            if not re.fullmatch(r"[0-9]+", raw):
+                raise _Bad(400, "missing id")
+            mid = int(raw)
+            if not self.store.memory_delete(mid):
+                raise _Bad(404, "no such memory")
+            self.store.audit_add("app", "memory_delete", f"id={mid}")
+            return await self._json(writer, 200, {"ok": True, "id": mid})
+        if path == "/v1/memory/notes" and method == "GET":
+            q = parse_qs(url.query)
+            try:
+                days = int(q.get("days", ["30"])[0])
+                limit = int(q.get("limit", ["100"])[0])
+            except ValueError:
+                raise _Bad(400, "bad days or limit")
+            term = q.get("q", [None])[0] or None
+            return await self._json(writer, 200, {
+                "ok": True,
+                "notes": self.store.notes_list(
+                    days=days, query=term, limit=limit,
+                    tz=getattr(self, "tz", None))})
+        if path == "/v1/memory/notes/edit" and method == "POST":
+            obj = self._parse_json(body)
+            nid = _strict_id(obj.get("id"))
+            text = obj.get("text")
+            if not isinstance(text, str):
+                raise _Bad(400, "missing text")
+            try:
+                out = self.store.notes_edit(nid, text)
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            if out is None:
+                raise _Bad(404, "no such note")
+            return await self._json(writer, 200, out)
+        if path == "/v1/memory/notes" and method == "DELETE":
+            raw = parse_qs(url.query).get("id", [""])[0]
+            if not re.fullmatch(r"[0-9]+", raw):
+                raise _Bad(400, "missing id")
+            nid = int(raw)
+            if not self.store.notes_delete(nid):
+                raise _Bad(404, "no such note")
+            return await self._json(writer, 200, {"ok": True, "id": nid})
+        if path == "/v1/memory/tombstones" and method == "GET":
+            return await self._json(writer, 200, {
+                "ok": True, "tombstones": self.store.tombstones_list(),
+                "total": len(self.store.tombstones_list()),
+                "cap": self.store.TOMBSTONE_CAP})
+        if path == "/v1/memory/tombstones" and method == "DELETE":
+            tid = parse_qs(url.query).get("id", [""])[0]
+            if not re.fullmatch(r"[0-9a-f]{8}", tid):
+                raise _Bad(400, "missing id")
+            if not self.store.tombstone_delete(tid):
+                raise _Bad(404, "no such tombstone")
+            self.store.audit_add("app", "tombstone_delete", f"id={tid}")
+            return await self._json(writer, 200, {"ok": True, "id": tid})
+        if path == "/v1/memory/export" and method == "GET":
+            return await self._json(writer, 200, {
+                "ok": True, "markdown": self.store.memory_export()})
+        if path == "/v1/memory/forget" and method == "POST":
+            obj = self._parse_json(body)
+            topic = obj.get("topic")
+            if not isinstance(topic, str) or not topic.strip():
+                raise _Bad(400, "missing topic")
+            try:
+                prev = self.store.forget_preview(topic.strip())
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            return await self._json(writer, 200, prev)
+        if path == "/v1/memory/forget/confirm" and method == "POST":
+            obj = self._parse_json(body)
+            token = obj.get("token")
+            if not isinstance(token, str) or not token:
+                raise _Bad(400, "missing token")
+            purge = obj.get("purge_history", False)
+            if not isinstance(purge, bool):
+                raise _Bad(400, "purge_history must be a boolean")
+            out = self.store.forget_confirm(token, purge_history=purge)
+            if out is None:
+                raise _Bad(404, "unknown or expired token")
+            self.store.audit_add(
+                "app", "forget_confirm",
+                f"mem={out['removed_memories']} "
+                f"notes={out['removed_notes']} "
+                f"hist={out['purged_history']}")
+            return await self._json(writer, 200, out)
+        if path == "/v1/side" or path.startswith("/v1/side/"):
+            return await self._side(method, path, url, writer, body)
+        if path == "/v1/sessions" and method == "GET":
+            return await self._json(writer, 200, self.store.list_sessions())
+        if path == "/v1/sessions/resume" and method == "POST":
+            obj = self._parse_json(body)
+            sid = obj.get("id")
+            if not isinstance(sid, str) or not sid:
+                raise _Bad(400, "missing id")
+            if self.on_session_resume is not None:
+                busy = self.on_session_resume(sid)
+                if busy:
+                    raise _Bad(409, busy)
+            out = self.store.resume_session(sid)
+            if out is None:
+                raise _Bad(404, "no such session")
+            # off the event loop: the rebuild is all SQLite work
+            await asyncio.to_thread(self._reload_chat_log)
+            if self.on_session_resumed is not None:
+                self.on_session_resumed(sid)
+            out["history_changed"] = True
+            return await self._json(writer, 200, out)
+        if path == "/v1/sessions/rename" and method == "POST":
+            obj = self._parse_json(body)
+            sid, title = obj.get("id"), obj.get("title")
+            if not isinstance(sid, str) or not sid:
+                raise _Bad(400, "missing id")
+            if not isinstance(title, str) or not title.strip():
+                raise _Bad(400, "missing title")
+            try:
+                out = self.store.rename_session(sid, title)
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            if out is None:
+                raise _Bad(404, "no such session")
+            return await self._json(writer, 200, out)
+        if path == "/v1/sessions" and method == "DELETE":
+            q = parse_qs(url.query)
+            sid = q.get("id", [""])[0]
+            if not sid:
+                raise _Bad(400, "missing id")
+            hard = q.get("purge", [""])[0] == "1"
+            try:
+                out = self.store.delete_session(sid, hard=hard)
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            if out is None:
+                raise _Bad(404, "no such session")
+            return await self._json(writer, 200, out)
+        if path == "/v1/sessions/restore" and method == "POST":
+            obj = self._parse_json(body)
+            sid = obj.get("id")
+            if not isinstance(sid, str) or not sid:
+                raise _Bad(400, "missing id")
+            out = self.store.restore_session(sid)
+            if out is None:
+                raise _Bad(404, "nothing to restore")
+            return await self._json(writer, 200, out)
+        if path == "/v1/tool" and method == "POST":
+            return await self._tool(writer, self._parse_json(body))
+        if path == "/v1/provider-env":
+            return await self._provider_env(writer, method, url, body)
+        if path == "/v1/messaging" or path.startswith("/v1/messaging/"):
+            return await self._messaging(writer, method, path, body)
+        if path.startswith("/v1/telegram/onboarding"):
+            return await self._tg_onboarding(writer, method, path, body)
+        if path == "/v1/telegram" and method == "GET":
+            return await self._control(writer, "telegram")
+        if path in ("/v1/telegram/approve", "/v1/telegram/revoke"):
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            arg = str(obj.get("code" if path.endswith("approve")
+                              else "user", "")).strip()
+            if not arg:
+                raise _Bad(400, "missing code" if path.endswith("approve")
+                           else "missing user")
+            return await self._control(
+                writer, ("telegram_approve:" if path.endswith("approve")
+                         else "telegram_revoke:") + arg)
+
+        if path == "/v1/commands":
+            if method != "GET":
+                raise _Bad(405, "method not allowed")
+            return await self._control(writer, "commands")
+        if path == "/v1/models":
+            if method == "GET":
+                return await self._models(writer, "list", None)
+            if method == "POST":
+                obj = self._parse_json(body)
+                if isinstance(obj, dict) and "context_window" in obj:
+                    await self._mc("set", {"context_window": obj["context_window"]})
+                    obj = {k: v for k, v in obj.items() if k != "context_window"}
+                    if not obj:
+                        return await self._models(writer, "list", None)
+                if not isinstance(obj, dict) or not (
+                        {"default", "reasoning_level", "fast"} & set(obj)):
+                    raise _Bad(400, "want default, reasoning_level, "
+                                    "context_window and/or fast")
+                if "fast" in obj and not isinstance(obj["fast"], bool):
+                    raise _Bad(400, "fast must be true or false")
+                for k in ("default", "reasoning_level"):
+                    if k in obj and obj[k] is not None \
+                            and not isinstance(obj[k], str):
+                        raise _Bad(400, f"{k} must be a string or null")
+                return await self._models(writer, "set", obj)
+            raise _Bad(405, "method not allowed")
+        if path == "/v1/model-config":
+            if self.on_model_config is None:
+                raise _Bad(404, "model config not available")
+            if method not in ("GET", "POST"):
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body) if method == "POST" else None
+            if method == "POST" and not isinstance(obj, dict):
+                raise _Bad(400, "want a json object")
+            r = self.on_model_config("set" if method == "POST" else "get", obj)
+            if asyncio.iscoroutine(r):
+                r = await r
+            if r.get("error"):
+                return await self._json(writer, 400, {"ok": False, **r})
+            return await self._json(writer, 200, {"ok": True, **r})
+        if path == "/v1/provider/models" and method == "GET":
+            if self.on_provider_models is None:
+                raise _Bad(404, "model lists not available")
+            nm = parse_qs(url.query).get("name", [""])[0]
+            if not nm:
+                raise _Bad(400, "missing name")
+            r = await self.on_provider_models(nm)
+            if r.get("error"):
+                raise _Bad(int(r.get("status") or 502), r["error"])
+            return await self._json(writer, 200, {"ok": True, **r})
+        if path == "/v1/provider" and method == "GET":
+            return await self._provider(writer, "list", None, with_models=True)
+        if path == "/v1/provider" and method == "POST":
+            obj = self._parse_json(body)
+            name = obj.get("name")
+            if name is not None and not isinstance(name, str):
+                raise _Bad(400, "name must be a string or null")
+            if obj.get("model") is not None:
+                if not isinstance(obj["model"], str) or not name:
+                    raise _Bad(400, "model needs a provider name")
+                await self._mc("set", {"models": {name: obj["model"]}})
+            return await self._provider(writer, "set", name, with_models=True)
+        if path == "/v1/fallbacks":
+            if method == "GET":
+                return await self._json(writer, 200, await self._fallbacks())
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            cur = [{"provider": x["provider"], "model_id": x.get("model_id", "")}
+                   for x in (await self._fallbacks())["fallbacks"]]
+            def norm(x):
+                if isinstance(x, str):
+                    x = {"provider": x}
+                if not isinstance(x, dict) or not isinstance(x.get("provider"), str):
+                    raise _Bad(400, "fallbacks is [{provider, model_id?}]")
+                m = x.get("model_id") if x.get("model_id") is not None else x.get("model")
+                return {"provider": x["provider"], "model_id": m or ""}
+            if "fallbacks" in obj:
+                lst = obj["fallbacks"]
+                if not isinstance(lst, list):
+                    raise _Bad(400, "fallbacks is [{provider, model_id?}]")
+                cur = []
+                for x in lst:
+                    it = norm(x)
+                    if it not in cur:      # exact repeats collapse
+                        cur.append(it)
+            if isinstance(obj.get("add"), dict):
+                it = norm(obj["add"])
+                if it in cur:
+                    raise _Bad(409, "already in the list")
+                cur.append(it)
+            if "remove" in obj:
+                r = obj["remove"]
+                r = norm(r) if isinstance(r, dict) else {"provider": r, "model_id": None}
+                hit = [i for i in cur if i["provider"] == r["provider"]
+                       and (r["model_id"] is None or i["model_id"] == r["model_id"])]
+                if not hit:
+                    raise _Bad(404, "not in the list")
+                cur.remove(hit[0])
+            await self._mc("set", {"fallback_items": cur})
+            return await self._json(writer, 200, await self._fallbacks())
+        if path == "/v1/settings/subagents":
+            if method in ("POST", "PUT"):
+                obj = self._parse_json(body)
+                keymap = {"max_workers": "parallel", "worker_max_steps": "max_steps",
+                          "timeout": "timeout", "reasoning": "reasoning_effort",
+                          "model": "model", "provider": "model",
+                          "model_id": "model_id"}
+                bad = set(obj) - set(keymap)
+                if bad:
+                    raise _Bad(400, "unknown key " + sorted(bad)[0])
+                if "provider" in obj and "model" in obj \
+                        and obj["provider"] != obj["model"]:
+                    raise _Bad(400, "provider and model are the same field")
+                if obj.get("provider") == "inherit":
+                    obj = dict(obj, provider=None)
+                if obj.get("model") == "inherit":
+                    obj = dict(obj, model=None)
+                if obj.get("model_id") and obj.get("provider", obj.get("model", "x")) is None:
+                    raise _Bad(400, "model_id needs a provider")
+                sets = {keymap[k]: v for k, v in obj.items()}
+                if sets.get("model", "x") is None:
+                    sets["model_id"] = None       # inherit: no own model
+                await self._mc("set", {"subagents": sets})
+            sa = (await self._mc("get", None))["subagents"]
+            return await self._json(writer, 200, {
+                "ok": True, "max_workers": sa["parallel"],
+                "worker_max_steps": sa["max_steps"], "timeout": sa["timeout"],
+                "reasoning": sa["reasoning_effort"], "model": sa["model"],
+                "provider": sa["model"], "model_id": sa["model_id"]})
+        if path in ("/v1/device", "/v1/device/status", "/v1/device/status"):
+            if method == "GET":
+                return await self._json(writer, 200, {
+                    "ok": True, **json.loads(
+                        self.store.kv_get("device_state", "{}") or "{}")})
+            if method not in ("POST", "PUT"):
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            try:
+                old = json.loads(self.store.kv_get("device_state", "{}")
+                                 or "{}")
+            except ValueError:
+                old = {}
+            stg = obj.get("storage")
+            afa = obj.get("all_files_access")
+            if afa is None and isinstance(stg, dict):
+                # nested form: {"storage": {"all_files": bool}}
+                afa = stg.get("all_files_access", stg.get("all_files"))
+            if afa is not None and not isinstance(afa, bool):
+                raise _Bad(400, "all_files_access is true or false")
+            if afa is not None:
+                old["all_files_access"] = afa
+                if "battery" not in obj:
+                    self.store.kv_set("device_state", json.dumps(old))
+                    return await self._json(writer, 200, {"ok": True})
+            bt = obj.get("battery")
+            if isinstance(bt, int) and not isinstance(bt, bool):
+                bt = {"level": bt, "charging": obj.get("charging")}   # flat form
+            if not isinstance(bt, dict):
+                raise _Bad(400, "battery is {level, charging, plugged, status, ts}")
+            lv = bt.get("level")
+            if not (type(lv) is int and 0 <= lv <= 100):
+                raise _Bad(400, "level is a whole number 0 to 100")
+            ch = bt.get("charging")
+            if ch is not None and not isinstance(ch, bool):
+                raise _Bad(400, "charging is true or false")
+            plugged = bt.get("plugged")
+            if plugged not in (None, "ac", "usb", "wireless", "none"):
+                raise _Bad(400, "plugged is ac, usb, wireless or none")
+            status = bt.get("status")
+            if status not in (None, "charging", "discharging", "full",
+                              "not_charging", "unknown"):
+                raise _Bad(400, "unknown status")
+            now = time.time()
+            ts = bt.get("ts")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                    or ts > now + 300 or ts < now - 86400:
+                ts = now              # missing or implausible: server time
+            st = {"battery": lv, "charging": ch, "plugged": plugged,
+                  "status": status, "ts": float(ts)}
+            if isinstance(old.get("all_files_access"), bool):
+                st["all_files_access"] = old["all_files_access"]
+            self.store.kv_set("device_state", json.dumps(st))
+            return await self._json(writer, 200, {"ok": True})
+        if path == "/v1/settings/auxiliary":
+            if method in ("POST", "PUT"):
+                obj = self._parse_json(body)
+                items = obj.get("tasks") if isinstance(obj.get("tasks"), dict) \
+                    else ({obj["task"]: {"provider": obj.get("provider"),
+                                         "model_id": obj.get("model_id")}}
+                          if "task" in obj else None)
+                if items is None:
+                    raise _Bad(400, "send {task, provider, model_id} or {tasks: {...}}")
+                await self._mc("set", {"aux": items})
+            elif method != "GET":
+                raise _Bad(405, "method not allowed")
+            r = await self._mc("get", None)
+            from .agent import AUX_TASKS
+            return await self._json(writer, 200, {"ok": True, "tasks": [
+                {"task": t, "label": AUX_TASKS[t],
+                 "provider": r["aux"][t]["provider"],
+                 "model_id": r["aux"][t]["model_id"]} for t in AUX_TASKS]})
+        if path == "/v1/cron":
+            if method == "GET":
+                return await self._control(writer, "cron")
+            if method == "POST":
+                obj = self._parse_json(body)
+                if not obj.get("when") or not obj.get("text"):
+                    raise _Bad(400, "missing when or text")
+                return await self._control(
+                    writer, "cron_create:" + json.dumps(
+                        {"when": str(obj["when"]),
+                         "text": str(obj["text"])}))
+            raise _Bad(405, "method not allowed")
+        if path in ("/v1/cron/pause", "/v1/cron/resume",
+                    "/v1/cron/delete", "/v1/cron/mark"):
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            sid = obj.get("id")
+            if type(sid) is not int:
+                try:
+                    sid = int(sid) if isinstance(sid, str) else None
+                except ValueError:
+                    sid = None
+            if sid is None:
+                raise _Bad(400, "missing id")
+            verb = path.rsplit("/", 1)[-1]
+            if verb == "mark":
+                full = 1 if obj.get("full_tools") is True else 0
+                return await self._control(writer,
+                                           f"cron_mark:{sid}:{full}")
+            return await self._control(writer, f"cron_{verb}:{sid}")
+
+        if path == "/v1/subagents" or path.startswith("/v1/subagents/"):
+            return await self._subagents(method, path, url, writer)
+        if path == "/v1/session/new":
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            return await self._control(writer, "new")
+        if path == "/v1/clear":          # alias of /v1/chat/clear
+            if method not in ("POST", "DELETE"):
+                raise _Bad(405, "method not allowed")
+            return await self._control(writer, "clear")
+        if path in ("/v1/stop", "/v1/pause", "/v1/resume", "/v1/chat/clear"):
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            action = path.rsplit("/", 1)[-1]
+            if action == "pause" and body:
+                # {"paused": false} on /v1/pause means resume
+                try:
+                    want = json.loads(body).get("paused")
+                except (ValueError, AttributeError):
+                    want = None
+                if want is False:
+                    action = "resume"
+            return await self._control(writer, action)
+        if path == "/v1/skills" or path.startswith("/v1/skills/"):
+            return await self._skills(method, path, writer, body)
+        if path == "/v1/mcp/approve":
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            if self.on_mcp_approve is None:
+                raise _Bad(404, "mcp is not set up")
+            h = self._parse_json(body).get("config_hash")
+            if not isinstance(h, str) or not h:
+                raise _Bad(400, "config_hash is required (from GET /v1/mcp)")
+            st = await self.on_mcp_approve(h)
+            if st is None:
+                raise _Bad(409, "config_hash does not match the current "
+                                "mcp.json; reload /v1/mcp and review again")
+            return await self._json(writer, 200, {"ok": True, **st})
+        if path == "/v1/mcp":
+            if method != "GET":
+                raise _Bad(405, "method not allowed")
+            st = self.on_mcp() if self.on_mcp else {"servers": [],
+                                                    "problems": []}
+            return await self._json(writer, 200, {"ok": True, **st})
+        if path in ("/v1/health", "/v1/message", "/v1/approval",
+                    "/v1/approval/pending", "/v1/models", "/v1/commands",
+                    "/v1/session/new",
+                    "/v1/events", "/v1/history", "/v1/history/search",
+                    "/v1/history/restore", "/v1/goal", "/v1/sessions",
+                    "/v1/sessions/resume", "/v1/sessions/rename",
+                    "/v1/sessions/restore",
+                    "/v1/clear", "/v1/provider/models", "/v1/model-config", "/v1/fallbacks",
+                    "/v1/settings/subagents", "/v1/settings/auxiliary", "/v1/device", "/v1/side", "/v1/side/message", "/v1/side/messages",
+                    "/v1/side/rename", "/v1/side/delete", "/v1/side/cleanup",
+                    "/v1/memory",
+                    "/v1/memory/edit", "/v1/memory/pin",
+                    "/v1/commitments", "/v1/commitments/status",
+                    "/v1/constraints", "/v1/constraints/remove", "/v1/audit/secrets", "/v1/memory/probe", "/v1/import",
+                    "/v1/import/whatsapp", "/v1/import/start",
+                    "/v1/import/resume", "/v1/import/pause", "/v1/import/cancel",
+                    "/v1/summary/versions", "/v1/summary/restore",
+                    "/v1/summary/rebuild",
+                    "/v1/memory/notes", "/v1/memory/notes/edit",
+                    "/v1/memory/export", "/v1/memory/forget",
+                    "/v1/memory/tombstones",
+                    "/v1/memory/forget/confirm") \
+                or path.startswith("/v1/file/"):
+            raise _Bad(405, "method not allowed")
+        raise _Bad(404, "not found")
+
+    async def _import(self, method, path, url, writer, body) -> None:
+        """WhatsApp history import: stage a per-chat export, pick the
+        owner's sender, run in the background (resumable), pause, cancel."""
+        from . import waimport as wi
+        import base64
+        import binascii
+        st = self.store
+        cfg_order = getattr(self, "import_date_order", "dmy")
+
+        async def kick():
+            if self.on_control is not None:
+                try:
+                    r = self.on_control("import_kick")
+                    if asyncio.iscoroutine(r):
+                        await r
+                except Exception:
+                    pass
+        if path == "/v1/import/whatsapp" and method == "POST":
+            obj = self._parse_json(body)
+            txt, b64 = obj.get("text"), obj.get("data_b64")
+            if isinstance(b64, str) and b64:
+                try:
+                    data = base64.b64decode(b64, validate=False)
+                except (binascii.Error, ValueError):
+                    raise _Bad(400, "data_b64 is not base64")
+            elif isinstance(txt, str) and txt.strip():
+                data = txt.encode("utf-8")
+            else:
+                raise _Bad(400, "send text or data_b64 (.txt or .zip)")
+            name = obj.get("name", "")
+            if not isinstance(name, str):
+                raise _Bad(400, "name is a string")
+            try:
+                out = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: wi.stage(st, data, name, cfg_order))
+            except ValueError as e:
+                raise _Bad(400, str(e))
+            st.audit_add("app", "import_stage", f"id={out['id']}")
+            return await self._json(writer, 200, {"ok": True, "import": out})
+        if path == "/v1/import" and method == "GET":
+            qid = parse_qs(url.query).get("id", [None])[0]
+            if qid is not None:
+                i = wi.get(st, _strict_id(int(qid)) if qid.isdigit() else -1)
+                if i is None:
+                    raise _Bad(404, "no such import")
+                return await self._json(writer, 200, {"ok": True,
+                                                      "import": i})
+            return await self._json(writer, 200, {
+                "ok": True, "imports": wi.listing(st)})
+        if method == "POST" and path in (
+                "/v1/import/start", "/v1/import/resume",
+                "/v1/import/pause", "/v1/import/cancel"):
+            obj = self._parse_json(body)
+            iid = _strict_id(obj.get("id"))
+            if wi.get(st, iid) is None:
+                raise _Bad(404, "no such import")
+            act = path.rsplit("/", 1)[1]
+            try:
+                if act in ("start", "resume"):
+                    owner = obj.get("owner_name", "")
+                    if not isinstance(owner, str):
+                        raise _Bad(400, "owner_name is a string")
+                    do = obj.get("date_order")
+                    if do is not None and do not in ("dmy", "mdy"):
+                        raise _Bad(400, "date_order is dmy or mdy")
+                    out = wi.start(st, iid, owner,
+                                   approve=obj.get("approve") is True,
+                                   date_order=do)
+                    await kick()
+                elif act == "pause":
+                    out = wi.pause(st, iid)
+                else:
+                    out = wi.cancel(st, iid)
+            except ValueError as e:
+                raise _Bad(409 if "cannot start" in str(e) else 400, str(e))
+            st.audit_add("app", f"import_{act}", f"id={iid}")
+            return await self._json(writer, 200, {"ok": True, "import": out})
+        raise _Bad(404, "not found")
+
+    async def _goal(self, writer, action: str, payload) -> None:
+        """Sustained goals: list, add, stop. 404 when the agent has no
+        goal hook, or the id is unknown; 400 on bad goal fields."""
+        if self.on_goal is None:
+            raise _Bad(404, "not found")
+        try:
+            r = self.on_goal(action, payload)
+            r = await r if asyncio.iscoroutine(r) else r
+        except ValueError as e:
+            raise _Bad(400, str(e))
+        if r is None:
+            raise _Bad(404, "not found")
+        await self._json(writer, 200, r)
+
+    # ---- endpoints ----
+
+    async def _skills(self, method, path, writer, body=b"") -> None:
+        from . import curator
+        parts = [p for p in path.split("/") if p][2:]      # after v1/skills
+        dd = self.data_dir
+        def _do(fn, *a):
+            try:
+                return fn(dd, *a)
+            except curator.CuratorError as e:
+                raise _Bad(e.status, str(e))
+        if not parts:
+            if method == "POST":
+                o = self._parse_json(body)
+                res = _do(curator.create, str(o.get("name", "")),
+                          str(o.get("description", "")),
+                          str(o.get("body", "")), "owner")
+                return await self._json(writer, 200, {"ok": True, **res})
+            if method != "GET":
+                raise _Bad(405, "method not allowed")
+            return await self._json(writer, 200, {
+                "ok": True, "skills": curator.listing(dd)})
+        if parts == ["import"]:
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            from . import skillimport
+            o = self._parse_json(body)
+            try:
+                res = await skillimport.import_skill(
+                    dd, str(o.get("url", "")), str(o.get("name", "")))
+            except curator.CuratorError as e:
+                raise _Bad(e.status, str(e))
+            return await self._json(writer, 200, {"ok": True, **res})
+        name = parts[0]
+        if len(parts) == 2 and parts[1] in ("enable", "disable") \
+                and method == "POST":
+            return await self._json(writer, 200, {"ok": True, **_do(
+                curator.set_enabled, name, parts[1] == "enable")})
+        if len(parts) == 1 and method in ("PUT", "PATCH"):
+            o = self._parse_json(body)
+            if method == "PATCH":
+                res = _do(curator.patch, name, str(o.get("find", "")),
+                          str(o.get("replace", "")))
+            else:
+                res = _do(curator.edit, name, o.get("description"),
+                          o.get("body"))
+            return await self._json(writer, 200, {"ok": True, **res})
+        if len(parts) == 1 and method == "GET":
+            sk = curator.get(dd, name)
+            if not sk:
+                raise _Bad(404, "no such skill")
+            return await self._json(writer, 200, {"ok": True, "skill": sk})
+        if len(parts) == 1 and method == "DELETE":
+            if not curator.delete(dd, name):
+                raise _Bad(404, "no such skill")
+            return await self._json(writer, 200, {"ok": True})
+        if len(parts) == 2 and parts[1] == "approve" and method == "POST":
+            try:
+                res = curator.approve(dd, name)
+            except curator.CuratorError as e:
+                raise _Bad(e.status, str(e))
+            return await self._json(writer, 200, {"ok": True, **res})
+        raise _Bad(405 if len(parts) <= 2 else 404, "method not allowed")
+
+    async def _side(self, method, path, url, writer, body) -> None:
+        if self.on_side is None:
+            raise _Bad(404, "side chats are not available")
+        q = parse_qs(url.query)
+        act = None
+        obj = {}
+        if path == "/v1/side" and method == "GET":
+            act = "list"
+            obj = {"q": q.get("q", [""])[0], "before": q.get("before", [""])[0]}
+            try:
+                obj["limit"] = max(1, min(200, int(q.get("limit", ["50"])[0])))
+            except ValueError:
+                raise _Bad(400, "bad limit")
+        elif path == "/v1/side" and method == "POST":
+            act, obj = "create", self._parse_json(body)
+        elif path == "/v1/side" and method == "DELETE":
+            act, obj = "delete", {"id": q.get("id", [""])[0]}
+        elif path == "/v1/side/messages" and method == "GET":
+            act = "messages"
+            obj = {"id": q.get("id", [""])[0],
+                   "limit": (q.get("limit") or ["100"])[0]}
+            try:
+                obj["limit"] = max(1, min(500, int(obj["limit"])))
+            except ValueError:
+                raise _Bad(400, "bad limit")
+        elif path == "/v1/side/delete" and method == "POST":
+            act, obj = "bulk_delete", self._parse_json(body)
+        elif path == "/v1/side/cleanup" and method == "POST":
+            act = "cleanup"
+            obj = self._parse_json(body) if body else {}
+        elif path == "/v1/side/rename" and method == "POST":
+            act, obj = "rename", self._parse_json(body)
+        elif path == "/v1/side/message" and method == "POST":
+            act, obj = "message", self._parse_json(body)
+            t = obj.get("text", "")
+            if not isinstance(t, str) or len(t) > MAX_TEXT:
+                raise _Bad(400, "text must be a string under 100k chars")
+        if act is None:
+            raise _Bad(405, "method not allowed")
+        r = self.on_side(act, obj)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if not r.get("ok"):
+            raise _Bad(int(r.get("status") or 400), r.get("error") or "failed")
+        await self._json(writer, 200, r)
+
+    async def _message(self, writer, obj: dict) -> None:
+        text = obj.get("text", "")
+        if not isinstance(text, str) or len(text) > MAX_TEXT:
+            raise _Bad(400, "text must be a string under 100k chars")
+        atts = obj.get("attachments") or []
+        if not isinstance(atts, list):
+            raise _Bad(400, "attachments must be a list")
+        decoded = []
+        for a in atts:
+            if not isinstance(a, dict):
+                raise _Bad(400, "bad attachment")
+            try:
+                raw = base64.b64decode(str(a.get("b64", "")), validate=True)
+            except Exception:
+                raise _Bad(400, "bad base64")
+            if len(raw) > MAX_ATTACHMENT:
+                raise _Bad(413, "attachment over 50MB")
+            decoded.append((safe_name(a.get("name")),
+                            str(a.get("mime") or ""), raw))
+        if not text.strip() and not decoded:
+            raise _Bad(400, "empty message")
+        os.makedirs(self.in_dir, exist_ok=True)
+        saved = []
+        stamp = int(self._now() * 1000)
+        for i, (name, mime, raw) in enumerate(decoded):
+            dest = os.path.join(self.in_dir, f"{stamp}-{i}-{name}")
+            with open(dest, "wb") as f:
+                f.write(raw)
+            saved.append({"name": name, "mime": mime, "path": dest})
+        hid = None
+        if text.strip() or saved:
+            hid = self.record_user(text.strip(), saved)
+            ids = self.__dict__.setdefault("_origin_hist", {})
+            ids[-stamp] = hid
+            while len(ids) > 200:
+                ids.pop(next(iter(ids)))
+        item = {"text": text.strip(), "source": "app",
+                "message_id": -stamp, "app_attachments": saved}
+        if not item["text"].startswith("/"):
+            self._mark_pending(-stamp, item["text"] or "[photo/voice/file]")
+        await self._json(writer, 202, {"ok": True, "msg_id": hid})
+        asyncio.ensure_future(self._deliver(item))
+
+    def _mark_pending(self, msg_id: int, text: str) -> None:
+        """Write the message into the pending list BEFORE telling the app
+        202, so a kill between the ack and the turn start is announced at
+        the next boot instead of lost (same kv key the agent reads; the
+        agent's own add is idempotent). Never blocks the message."""
+        try:
+            d = json.loads(self.store.kv_get("pending_msgs", "{}") or "{}")
+            if not isinstance(d, dict):
+                d = {}
+            d[str(msg_id)] = (text or "[photo/voice/file]")[:300]
+            self.store.kv_set("pending_msgs", json.dumps(d))
+        except Exception:
+            pass
+
+    async def _tool(self, writer, obj: dict) -> None:
+        """Run one browser tool with no model in the loop, for verifying
+        the tools on a device: {"name": "browser_open", "args": {...}}."""
+        name, args = obj.get("name"), obj.get("args") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            raise _Bad(400, "want name and args")
+        if self.on_tool is None or not name.startswith("browser_"):
+            raise _Bad(404, "no such tool")
+        r = self.on_tool(name, args)
+        if asyncio.iscoroutine(r):
+            r = await r
+        # a failure is a typed result (browser.Fail), not a guess from the
+        # first words; text from other backends falls back to the old check
+        from .browser import Fail
+        res = str(r)
+        bad = isinstance(r, Fail) or res.startswith(
+            ("Browser error", "BLOCKED", "FAILED", "error")) or "\nFAILED " in res
+        await self._json(writer, 200, {"ok": not bad, "result": res[:20000]})
+
+    async def _models(self, writer, action: str, obj) -> None:
+        """The model picker: every model with state, context, price hint
+        and reasoning levels, plus this chat's default model and level."""
+        if self.on_models is None:
+            raise _Bad(404, "model list not available")
+        r = self.on_models(action, obj)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if r is None:
+            raise _Bad(404, "unknown model")
+        if r.get("error"):
+            return await self._json(writer, 400, {"ok": False, **r})
+        await self._json(writer, 200, {"ok": True, **r})
+
+    async def _mc(self, action, obj):
+        if self.on_model_config is None:
+            raise _Bad(404, "model config not available")
+        r = self.on_model_config(action, obj)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if r.get("error"):
+            raise _Bad(400, r["error"])
+        return r
+
+    async def _fallbacks(self) -> dict:
+        r = await self._mc("get", None)
+        by = {m["name"]: m for m in r["models"]}
+        return {"ok": True, "fallbacks": [
+            {"provider": i["provider"], "model_id": i["model_id"],
+             "model": i["model_id"] or by[i["provider"]]["model"],
+             "label": by[i["provider"]]["label"]}
+            for i in r["fallback_items"] if i["provider"] in by],
+            "available": [{"provider": m["name"], "model_id": "",
+                           "model": m["model"], "label": m["label"]}
+                          for m in r["models"]]}
+
+    async def _provider(self, writer, action: str, name,
+                        with_models: bool = False) -> None:
+        """list: every provider with its state and the pinned one.
+        set: pin the chain to one provider, or back to failover (null)."""
+        if self.on_provider is None:
+            raise _Bad(404, "provider control not available")
+        r = self.on_provider(action, name)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if r is None:
+            raise _Bad(404, "unknown provider")
+        if r.get("error"):
+            raise _Bad(400, r["error"])
+        if with_models and self.on_model_config is not None \
+                and isinstance(r.get("providers"), list):
+            ms = (await self._mc("get", None))["models"]
+            host = {m["name"]: m["provider"] for m in ms}
+            for p in r["providers"]:
+                p["models"] = sorted({m["model"] for m in ms if m["model"]
+                                      and m["provider"] == host.get(p["name"])})
+        await self._json(writer, 200, {"ok": True, **r})
+
+    async def _subagents(self, method, path, url, writer) -> None:
+        """Sub-agent (worker task) view for the app: list with live
+        status, one task's final report, cancel, retry from last step."""
+        if path == "/v1/subagents":
+            if method != "GET":
+                raise _Bad(405, "method not allowed")
+            q = parse_qs(url.query)
+            status = q.get("status", ["all"])[0]
+            if status not in ("all", "running", "finished"):
+                raise _Bad(400, "status is all, running or finished")
+            try:
+                limit = int(q.get("limit", ["50"])[0])
+            except ValueError:
+                raise _Bad(400, "bad limit")
+            return await self._control(
+                writer, "subagents:" + json.dumps(
+                    {"status": status, "limit": limit}))
+        parts = path[len("/v1/subagents/"):].split("/")
+        try:
+            tid = int(parts[0])
+        except ValueError:
+            raise _Bad(400, "bad id")
+        if len(parts) == 1:
+            if method != "GET":
+                raise _Bad(405, "method not allowed")
+            return await self._control(writer, f"subagent:{tid}",
+                                       missing_404=True)
+        if len(parts) == 2 and parts[1] in ("cancel", "retry"):
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            return await self._control(
+                writer, f"subagent_{parts[1]}:{tid}", missing_404=True)
+        raise _Bad(404, "not found")
+
+    async def _control(self, writer, action: str,
+                       missing_404: bool = False) -> None:
+        """stop: cancel running work. pause/resume: the emergency stop for
+        new automatic work. clear: wipe the chat history."""
+        if self.on_control is None:
+            raise _Bad(404, "controls not available")
+        r = self.on_control(action)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if action == "clear":
+            self.clear_history()
+        if missing_404 and isinstance(r, dict) and r.get("ok") is False:
+            # "no such task" is a 404, "not running"/"not retryable" a 409
+            code = 404 if "no such" in str(r.get("error", "")) else 409
+            return await self._json(writer, code, r)
+        await self._json(writer, 200, {"ok": True, **(r or {})})
+
+    async def _provider_env(self, writer, method, url, body) -> None:
+        from . import providerenv as pe
+        if getattr(self, "_penv", None) is None:
+            self._penv = pe.ProviderEnv(self.data_dir,
+                                        getattr(self, "provider_envs", ()))
+            self._penv.load_into_env()
+        try:
+            if method == "GET":
+                return await self._json(writer, 200, {
+                    "ok": True, "keys": self._penv.listing()})
+            if method == "POST":
+                obj = self._parse_json(body)
+                r = self._penv.set(obj.get("env"), obj.get("value"))
+            elif method == "DELETE":
+                r = self._penv.delete(
+                    parse_qs(url.query).get("env", [""])[0])
+            else:
+                raise _Bad(405, "method not allowed")
+        except pe.ProviderEnvError as e:
+            raise _Bad(e.status, e.msg)
+        await self._json(writer, 200, {"ok": True, **r})
+
+    async def _messaging(self, writer, method, path, body) -> None:
+        from . import messaging as ms
+        if getattr(self, "_messaging_store", None) is None:
+            self._messaging_store = ms.Messaging(self.data_dir)
+        m = self._messaging_store
+        live = False
+        if self.on_control is not None:
+            try:
+                r = self.on_control("telegram")
+                if asyncio.iscoroutine(r):
+                    r = await r
+                live = bool((r or {}).get("enabled"))
+            except Exception:
+                live = False
+        rest = path[len("/v1/messaging"):].strip("/")
+        try:
+            if rest == "":
+                if method != "GET":
+                    raise _Bad(405, "method not allowed")
+                return await self._json(writer, 200, {
+                    "ok": True, "platforms": m.listing(live)})
+            if "/" in rest:
+                raise _Bad(404, "not found")
+            if method == "GET":
+                one = [p for p in m.listing(live) if p["id"] == rest]
+                if not one:
+                    raise _Bad(404, "unknown platform")
+                return await self._json(writer, 200, {"ok": True, **one[0]})
+            if method != "POST":
+                raise _Bad(405, "method not allowed")
+            obj = self._parse_json(body)
+            view = m.update(rest, obj.get("enabled"), obj.get("fields"),
+                            obj.get("clear"), live)
+        except ms.MessagingError as e:
+            raise _Bad(e.status, e.msg)
+        await self._json(writer, 200, {"ok": True, **view})
+
+    async def _tg_onboarding(self, writer, method, path, body) -> None:
+        from . import onboarding as ob
+        if getattr(self, "_onboarding", None) is None:
+            self._onboarding = ob.Onboarding(self.data_dir)
+        o = self._onboarding
+        rest = path[len("/v1/telegram/onboarding"):].strip("/").split("/")
+        try:
+            if rest == [""] or rest == []:
+                raise _Bad(404, "not found")
+            if rest == ["start"]:
+                if method != "POST":
+                    raise _Bad(405, "method not allowed")
+                return await self._json(writer, 200, o.start())
+            pid = rest[0]
+            sub = rest[1] if len(rest) > 1 else ""
+            if len(rest) > 2 or sub not in ("", "apply", "token"):
+                raise _Bad(404, "not found")
+            if sub == "" and method == "GET":
+                r = o.status(pid)
+            elif sub == "" and method == "DELETE":
+                r = o.cancel(pid)
+            elif sub == "apply" and method == "POST":
+                r = o.apply(pid, self._parse_json(body).get("allowed_user_ids"))
+                if self.on_control is not None:
+                    c = self.on_control("telegram_restart")
+                    if asyncio.iscoroutine(c):
+                        await c
+            elif sub == "token" and method == "POST":
+                r = o.submit_token(pid, self._parse_json(body).get("bot_token"))
+            else:
+                raise _Bad(405, "method not allowed")
+        except ob.OnboardingError as e:
+            raise _Bad(e.status, e.msg)
+        await self._json(writer, 200, r)
+
+    async def _deliver(self, item: dict) -> None:
+        try:
+            r = self.on_message(item)
+            if asyncio.iscoroutine(r):
+                await r
+        except Exception:
+            pass
+
+    async def _approval(self, writer, obj: dict) -> None:
+        aid, dec = obj.get("id"), obj.get("decision")
+        choice, reason = obj.get("choice"), obj.get("reason")
+        if dec in ("once", "session", "always", "deny"):
+            # the UI's own words: decision=once|session|always|deny
+            if choice is None:
+                choice = dec
+            dec = "no" if dec == "deny" else "yes"
+        if not isinstance(aid, str) or not aid or dec not in ("yes", "no"):
+            raise _Bad(400, "want id and decision yes|no|once|session|always|deny")
+        if choice is not None and choice not in (
+                "once", "session", "always", "deny"):
+            raise _Bad(400, "choice is once|session|always|deny")
+        if reason is not None and (not isinstance(reason, str)
+                                   or len(reason) > 500):
+            raise _Bad(400, "reason is text up to 500 characters")
+        if self.on_approval is None:
+            raise _Bad(404, "unknown approval")
+        extra = {k: v for k, v in (("choice", choice), ("reason", reason))
+                 if v is not None}
+        r = self.on_approval(aid, dec == "yes", **extra)
+        if asyncio.iscoroutine(r):
+            r = await r
+        if r == "answered":
+            raise _Bad(409, "already answered")
+        if not r:
+            raise _Bad(404, "unknown approval")
+        await self._json(writer, 200, {"ok": True,
+                                       **(r if isinstance(r, dict) else {})})
+
+    async def _approval_pending(self, writer) -> None:
+        """Open approval cards as their original events: an app that
+        restarted or reconnected rebuilds its cards from this."""
+        r = self.on_approval_pending() if self.on_approval_pending else []
+        if asyncio.iscoroutine(r):
+            r = await r
+        await self._json(writer, 200, {"ok": True, "approvals": r or []})
+
+    async def _stream(self, writer, since: int) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        cursor = since
+        while not self._stopping:
+            wake = self._wake
+            rows = self.events_since(cursor)
+            for ev in rows:
+                cursor = ev["seq"]
+                writer.write(
+                    f"id: {ev['seq']}\ndata: "
+                    f"{json.dumps(ev, ensure_ascii=False)}\n\n".encode())
+            if rows:
+                await writer.drain()
+                continue
+            try:
+                await asyncio.wait_for(wake.wait(), KEEPALIVE)
+            except asyncio.TimeoutError:
+                writer.write(b": keepalive\n\n")
+                await writer.drain()
+
+    async def _file(self, writer, name: str) -> None:
+        name = unquote(name)
+        if name != safe_name(name) or name.startswith("."):
+            raise _Bad(404, "not found")
+        base = os.path.realpath(self.out_dir)
+        real = os.path.realpath(os.path.join(base, name))
+        if not real.startswith(base + os.sep) or not os.path.isfile(real):
+            raise _Bad(404, "not found")
+        with open(real, "rb") as f:
+            data = f.read()
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        await self._send(writer, 200, ctype, data,
+                         f'Content-Disposition: attachment; '
+                         f'filename="{name}"\r\n')
+
+
+def register(app) -> AppAPI:
+    """One-line hook for agent.py: builds the API on the agent's store and
+    keeps it as app.appapi. The agent then runs `app.appapi.serve()` in its
+    loop list and calls `app.appapi.emit(...)` next to each Telegram send."""
+    cfg = app.cfg
+    api = AppAPI(
+        app.store, cfg.data_dir,
+        on_message=app.handle,
+        on_approval=getattr(app, "app_approval", None),
+        on_approval_pending=getattr(app, "app_approval_pending", None),
+        on_models=getattr(app, "app_models", None),
+        on_control=getattr(app, "app_control", None),
+        on_tool=getattr(app, "app_tool", None),
+        on_provider=getattr(app, "app_provider", None),
+        on_goal=getattr(app, "app_goal", None),
+        on_mcp=getattr(app, "app_mcp", None),
+        on_mcp_approve=getattr(app, "app_mcp_approve", None),
+        on_diag=getattr(app, "app_diag", None),
+        on_side=getattr(app, "side_action", None),
+        on_model_config=getattr(app, "_app_model_config", None),
+        on_provider_models=getattr(app, "app_provider_models", None),
+        on_session_resume=getattr(app, "app_session_resume", None),
+        on_session_resumed=getattr(app, "app_session_resumed", None),
+        port=int(getattr(cfg, "app_port", PORT)))
+    api.tz = getattr(cfg, "timezone", None)
+    api.import_date_order = getattr(cfg, "import_date_order", "dmy")
+    api.provider_envs = {p.api_key_env for p in getattr(cfg, "providers", [])
+                         if getattr(p, "api_key_env", "")}
+    app.appapi = api
+    return api

@@ -1,0 +1,241 @@
+"""LLM provider pin: the app can shrink the failover chain to one provider."""
+
+import os
+
+from solus.config import Config, Provider
+from solus.llm import LLM
+
+
+def make_llm(tmp_path):
+    os.environ["K_ONE"] = "x"
+    os.environ.pop("K_TWO", None)
+    cfg = Config(
+        telegram_token_env="T",
+        allowed_users=[1],
+        providers=[
+            Provider(name="one", base_url="http://x", api_key_env="K_ONE",
+                     model="m1"),
+            Provider(name="two", base_url="http://y", api_key_env="K_TWO",
+                     model="m2"),
+        ],
+        data_dir=str(tmp_path),
+    )
+    return LLM(cfg)
+
+
+def test_pin_narrows_chain(tmp_path):
+    llm = make_llm(tmp_path)
+    assert llm.pinned() is None
+    assert [p.name for p in llm._available()] == ["one"]
+    p = llm.pin_provider("two")
+    assert p.name == "two" and llm.pinned() == "two"
+    # no key on two: the pin falls through to the ready entry
+    assert [p.name for p in llm._available()] == ["one"]
+    os.environ["K_TWO"] = "y"
+    assert [p.name for p in llm._available()] == ["two"]
+    llm.pin_provider(None)
+    assert llm.pinned() is None
+    assert [p.name for p in llm._available()] == ["one", "two"]
+
+
+def test_pin_unknown_name_raises(tmp_path):
+    llm = make_llm(tmp_path)
+    try:
+        llm.pin_provider("ghost")
+        assert False, "expected KeyError"
+    except KeyError:
+        pass
+    assert llm.pinned() is None
+
+
+def test_provider_states(tmp_path):
+    llm = make_llm(tmp_path)
+    states = {p["name"]: p for p in llm.provider_states()}
+    assert states["one"]["state"] == "ready"
+    assert states["two"]["state"] == "no_key"
+    assert states["one"]["pinned"] is False
+    llm.pin_provider("one")
+    states = {p["name"]: p for p in llm.provider_states()}
+    assert states["one"]["pinned"] is True
+    assert states["one"]["model"] == "m1"
+    llm._down_until["one"] = 9e18
+    states = {p["name"]: p for p in llm.provider_states()}
+    assert states["one"]["state"] == "cooldown"
+
+
+def test_reasoning_and_usage_helpers():
+    from solus import llm as L
+    assert L._reasoning_of({"reasoning_content": "think"}) == "think"
+    assert L._reasoning_of({"reasoning": "t2"}) == "t2"
+    assert L._reasoning_of({"content": "x"}) == ""
+
+    class P:
+        name = "nim"
+        context = 8000
+    u = L._usage_of({"usage": {"prompt_tokens": 90, "completion_tokens": 10,
+                               "total_tokens": 100}}, P())
+    assert u == {"used": 100, "prompt": 90, "completion": 10,
+                 "provider": "nim", "limit": 8000}
+    assert L._usage_of({"usage": {}}, P()) == {}
+
+
+def test_keyed_entry_off_in_the_chain_runs_for_worker_and_aux_only(tmp_path):
+    from solus.llm import WORKER_PREF
+    os.environ["K_ONE"] = "x"
+    os.environ["K_OR"] = "y"
+    os.environ.pop("K_NOKEY", None)
+    cfg = Config(
+        telegram_token_env="T", allowed_users=[1], data_dir=str(tmp_path),
+        providers=[
+            Provider(name="nim", base_url="http://x", api_key_env="K_ONE",
+                     model="m1"),
+            Provider(name="openrouter-tinsel", base_url="http://o",
+                     api_key_env="K_OR", model="m2", enabled=False),
+            Provider(name="or-nokey", base_url="http://p",
+                     api_key_env="K_NOKEY", model="m3", enabled=False)])
+    llm = LLM(cfg)
+    # the failover chain never includes the disabled entry
+    assert [p.name for p in llm._available()] == ["nim"]
+    tok = WORKER_PREF.set("openrouter-tinsel")
+    try:
+        assert [p.name for p in llm._available()][0] == "openrouter-tinsel"
+    finally:
+        WORKER_PREF.reset(tok)
+    tok = WORKER_PREF.set("or-nokey")       # no key: still refused
+    try:
+        assert "or-nokey" not in [p.name for p in llm._available()]
+    finally:
+        WORKER_PREF.reset(tok)
+    st = {s["name"]: s for s in llm.provider_states()}
+    assert st["openrouter-tinsel"]["state"] == "disabled"
+    assert st["openrouter-tinsel"]["worker_ok"] is True
+    assert st["or-nokey"]["worker_ok"] is False
+    assert {m["name"]: m["worker_ok"] for m in llm.models_list()}[
+        "openrouter-tinsel"] is True
+
+
+def test_pinned_entry_in_cooldown_falls_through_to_ready_one(tmp_path):
+    import time
+    os.environ["K_ONE"] = "x"
+    os.environ["K_OR"] = "y"
+    cfg = Config(
+        telegram_token_env="T", allowed_users=[1], data_dir=str(tmp_path),
+        providers=[
+            Provider(name="nim-main", base_url="http://x",
+                     api_key_env="K_ONE", model="m1"),
+            Provider(name="openrouter-tinsel", base_url="http://o",
+                     api_key_env="K_OR", model="m2")])
+    llm = LLM(cfg)
+    llm.pin_provider("openrouter-tinsel")
+    assert [p.name for p in llm._available()] == ["openrouter-tinsel"]
+    assert llm.pin_fell_back is False
+    llm._down_until["openrouter-tinsel"] = time.time() + 60   # 429
+    assert [p.name for p in llm._available()] == ["nim-main"]
+    assert llm.pin_fell_back is True
+    llm._down_until.clear()
+    assert [p.name for p in llm._available()] == ["openrouter-tinsel"]
+    assert llm.pin_fell_back is False
+
+
+def test_stamp_build_falls_back_to_github_sha_or_fails(tmp_path):
+    import shutil, subprocess, sys
+    root = tmp_path / "r"
+    (root / "scripts").mkdir(parents=True)
+    (root / "solus").mkdir()
+    shutil.copy("scripts/stamp_build.py", root / "scripts")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GITHUB_SHA", "SOLUS_BUILD")}
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_path)
+    bad = subprocess.run([sys.executable, str(root / "scripts/stamp_build.py")],
+                         env=env, capture_output=True, text=True)
+    assert bad.returncode != 0 and not (root / "solus/BUILD").exists()
+    env["GITHUB_SHA"] = "abcdef1234567"
+    ok = subprocess.run([sys.executable, str(root / "scripts/stamp_build.py")],
+                        env=env, capture_output=True, text=True)
+    assert ok.returncode == 0
+    assert (root / "solus/BUILD").read_text().strip() == "abcdef1"
+
+
+def test_openrouter_reasoning_details_are_read_and_requested(tmp_path):
+    import solus.llm as L
+    d = {"reasoning_details": [
+        {"type": "reasoning.text", "text": "step one. "},
+        {"type": "reasoning.encrypted", "data": "XXXX"},
+        {"type": "reasoning.summary", "summary": "so two."}]}
+    assert L._reasoning_of(d) == "step one. so two."
+    assert L._reasoning_of({"reasoning": "plain", **d}) == "plain"
+    assert L._reasoning_of({"reasoning_details": [{"type": "reasoning.encrypted"}]}) == ""
+
+    cfg = Config(telegram_token_env="T", allowed_users=[1],
+                 data_dir=str(tmp_path), providers=[
+        Provider(name="openrouter-tinsel", base_url="https://openrouter.ai/api/v1",
+                 api_key_env="K_OR", model="m", reasoning_levels=["low", "high"]),
+        Provider(name="nim", base_url="http://nim", api_key_env="K_N",
+                 model="m")])
+    llm = LLM(cfg)
+    llm.reasoning_level = "high"
+    tok = L.FRONT_REASONING.set(lambda t: None)
+    try:
+        b = {}
+        llm._apply_reasoning(cfg.providers[0], b)
+        assert b["include_reasoning"] is True
+        assert b["reasoning"] == {"effort": "high"} and b["reasoning_effort"] == "high"
+        b = {}
+        llm._apply_reasoning(cfg.providers[1], b)
+        assert b == {}
+    finally:
+        L.FRONT_REASONING.reset(tok)
+    b = {}                    # a worker / quiet call asks for nothing
+    llm._apply_reasoning(cfg.providers[0], b)
+    assert b == {}
+
+
+def _sse(chunks):
+    import json as _j
+    return "".join("data: " + _j.dumps({"choices": [{"delta": c}]}) + "\n\n"
+                   for c in chunks) + "data: [DONE]\n\n"
+
+
+def test_streamed_reasoning_shapes_emit_events_and_trace(tmp_path):
+    """Recorded-shape stream: reasoning as a string, as typed
+    reasoning_details blocks (text, summary, encrypted) and as a list of
+    parts. Every readable shape emits reasoning; encrypted and empty ones
+    emit nothing and the trace shows their shape without content."""
+    import asyncio
+    import httpx
+    import solus.llm as L
+    chunks = [
+        {"reasoning": "", "content": ""},
+        {"reasoning": "Think A. "},
+        {"reasoning_details": [{"type": "reasoning.text", "text": "Think B. "}]},
+        {"reasoning_details": [{"type": "reasoning.summary",
+                                "summary": "Sum C. "}]},
+        {"reasoning_details": [{"type": "reasoning.encrypted",
+                                "data": "ZZZZ"}]},
+        {"reasoning_details": [{"type": "reasoning.text",
+                                "content": [{"text": "Part D."}]}]},
+        {"content": "answer"},
+    ]
+    llm = make_llm(tmp_path)
+    p = llm.cfg.providers[0]
+    p.base_url = "https://openrouter.ai/api/v1"
+
+    def handler(request):
+        return httpx.Response(200, text=_sse(chunks),
+                              headers={"content-type": "text/event-stream"})
+    llm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    seen, tr = [], []
+    llm.trace_cb = lambda ev, **kw: tr.append((ev, kw))
+    tok = L.FRONT_REASONING.set(seen.append)
+    os.environ[p.api_key_env] = "k"
+    try:
+        out = asyncio.run(llm.chat_stream(
+            [{"role": "user", "content": "hi"}], on_delta=lambda t: None))
+    finally:
+        L.FRONT_REASONING.reset(tok)
+    assert "".join(seen) == "Think A. Think B. Sum C. Part D."
+    assert out["content"] == "answer"
+    assert out["reasoning"] == "Think A. Think B. Sum C. Part D."
+    ev, kw = [t for t in tr if t[0] == "llm_stream_keys"][0]
+    assert kw["include_reasoning"] is True and kw["shapes"]
+    assert "Think" not in repr(kw)

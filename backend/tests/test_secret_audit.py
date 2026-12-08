@@ -1,0 +1,50 @@
+import json
+from solus.store import Store
+from solus import audit, memfiles
+from test_appapi import make, req, run
+
+KEY = "sk-or-v1-" + "0123456789abcdef" * 4
+
+
+def _plant(tmp_path):
+    st = Store(str(tmp_path))
+    st.remember("fact", f"openrouter key is {KEY}")
+    st.remember("fact", "likes tea")
+    st.add_message("chat", "user", f"here {KEY}")
+    st.chat_summary_set(f"Owner shared {KEY}.", 1)
+    memfiles.write(str(tmp_path), "memory", f"- key {KEY}")
+    return st
+
+
+def test_report_only_then_scrub(tmp_path):
+    st = _plant(tmp_path)
+    r = audit.secret_audit(st)
+    assert not r["clean"] and r["scrubbed"] == 0
+    assert {"memory", "messages", "summary", "memory_files"} <= set(r["found"])
+    assert KEY not in json.dumps(r)                       # never echoes values
+    r2 = audit.secret_audit(st, scrub=True)
+    assert r2["scrubbed"] >= 3
+    r3 = audit.secret_audit(st)
+    assert set(r3["found"]) == {"messages"}               # history reported, not edited
+    assert KEY not in st.chat_summary("chat")["text"]
+    assert st.recall("openrouter key") == [] or KEY not in " ".join(st.recall("openrouter key"))
+    assert KEY not in memfiles.read(str(tmp_path), "memory")
+
+
+def test_empty_store_clean(tmp_path):
+    assert audit.secret_audit(Store(str(tmp_path)))["clean"]
+
+
+def test_api(tmp_path):
+    async def go():
+        api, _ = make(tmp_path)
+        api.store.remember("fact", f"k {KEY}")
+        await api.start()
+        s, r = await req(api, "POST", "/v1/audit/secrets", {})
+        d = json.loads(r)
+        assert s == 200 and d["found"] == {"memory": 1} and KEY.encode() not in r
+        assert (await req(api, "POST", "/v1/audit/secrets", {"scrub": "yes"}))[0] == 400
+        s, r = await req(api, "POST", "/v1/audit/secrets", {"scrub": True})
+        assert json.loads(r)["scrubbed"] == 1
+        assert json.loads((await req(api, "POST", "/v1/audit/secrets", {}))[1])["clean"]
+    run(go())

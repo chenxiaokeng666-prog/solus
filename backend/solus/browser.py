@@ -1,0 +1,1217 @@
+"""AI browser: headless Chromium driven over the Chrome DevTools Protocol.
+
+Stdlib asyncio plus httpx only. A tiny RFC 6455 websocket client talks CDP to
+Chromium on the phone:
+
+    chromium --headless=new --no-sandbox --remote-debugging-port=9222 \
+        --remote-debugging-address=127.0.0.1
+
+Page text is always returned wrapped as untrusted data. Only http(s) URLs to
+public hosts are opened, so a page can never steer the browser at the agent's
+own loopback services (app server, phone socket, the CDP port itself).
+
+Integration (agent.py owner): one line, ``browser.register(app)``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import urllib.parse
+
+import httpx
+
+from . import netpolicy, secrets
+from .browser_ops import FormOps
+
+DEFAULT_ENDPOINT = "http://127.0.0.1:9222"
+MAX_TEXT = 12000
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class BrowserError(Exception):
+    pass
+
+
+# ---------- minimal websocket (RFC 6455) ----------
+
+def encode_frame(payload: bytes, opcode: int = 1, mask: bool = True) -> bytes:
+    head = bytes([0x80 | opcode])
+    n = len(payload)
+    mbit = 0x80 if mask else 0
+    if n < 126:
+        head += bytes([mbit | n])
+    elif n < 65536:
+        head += bytes([mbit | 126]) + struct.pack(">H", n)
+    else:
+        head += bytes([mbit | 127]) + struct.pack(">Q", n)
+    if not mask:
+        return head + payload
+    key = os.urandom(4)
+    masked = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+    return head + key + masked
+
+
+async def read_frame(reader: asyncio.StreamReader, max_size: int = 64 << 20):
+    """Return (fin, opcode, payload). Unmasks client frames when present."""
+    b1, b2 = await reader.readexactly(2)
+    fin, opcode = bool(b1 & 0x80), b1 & 0x0F
+    n = b2 & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", await reader.readexactly(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", await reader.readexactly(8))[0]
+    if n > max_size:
+        raise BrowserError("websocket frame too large")
+    key = await reader.readexactly(4) if b2 & 0x80 else None
+    data = await reader.readexactly(n) if n else b""
+    if key:
+        data = bytes(b ^ key[i % 4] for i, b in enumerate(data))
+    return fin, opcode, data
+
+
+class WebSocket:
+    def __init__(self, reader, writer):
+        self.r, self.w = reader, writer
+        self._lock = asyncio.Lock()
+        self.closed = False
+
+    @classmethod
+    async def connect(cls, url: str, timeout: float = 10):
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "ws":
+            raise BrowserError("only ws:// CDP endpoints are supported")
+        host, port = u.hostname, u.port or 80
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, limit=1 << 26), timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        writer.write((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                      ).encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        lines = head.decode("latin1").split("\r\n")
+        if " 101 " not in lines[0]:
+            writer.close()
+            raise BrowserError(f"websocket upgrade refused: {lines[0]}")
+        hdrs = {k.lower(): v.strip() for k, v in
+                (l.split(":", 1) for l in lines[1:] if ":" in l)}
+        want = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        if hdrs.get("sec-websocket-accept") != want:
+            writer.close()
+            raise BrowserError("bad websocket accept key")
+        return cls(reader, writer)
+
+    async def send(self, text: str):
+        async with self._lock:
+            self.w.write(encode_frame(text.encode(), 1, mask=True))
+            await self.w.drain()
+
+    async def recv(self) -> str | None:
+        """Next text message, or None when the peer closed."""
+        buf, first = b"", None
+        while True:
+            try:
+                fin, op, data = await read_frame(self.r)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                self.closed = True
+                return None
+            if op == 8:
+                self.closed = True
+                return None
+            if op == 9:  # ping -> pong
+                async with self._lock:
+                    self.w.write(encode_frame(data, 10, mask=True))
+                continue
+            if op == 10:
+                continue
+            if op in (1, 2):
+                first, buf = op, data
+            else:  # continuation
+                buf += data
+            if fin:
+                return buf.decode("utf-8", "replace")
+
+    async def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.w.write(encode_frame(b"", 8, mask=True))
+                await self.w.drain()
+            except Exception:
+                pass
+        try:
+            self.w.close()
+        except Exception:
+            pass
+
+
+# ---------- CDP session ----------
+
+class CDP:
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self._id = 0
+        self._pending: dict[int, asyncio.Future] = {}
+        self._waiters: list[tuple[str, asyncio.Future]] = []
+        self.handlers: dict = {}
+        self._task = asyncio.ensure_future(self._pump())
+
+    async def _pump(self):
+        while True:
+            raw = await self.ws.recv()
+            if raw is None:
+                break
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if "id" in msg:
+                fut = self._pending.pop(msg["id"], None)
+                if fut and not fut.done():
+                    if "error" in msg:
+                        fut.set_exception(BrowserError(
+                            str(msg["error"].get("message", msg["error"]))))
+                    else:
+                        fut.set_result(msg.get("result", {}))
+            elif "method" in msg:
+                h = self.handlers.get(msg["method"])
+                if h:
+                    try:
+                        h(msg.get("params", {}))
+                    except Exception:
+                        pass
+                for item in list(self._waiters):
+                    if item[0] == msg["method"] and not item[1].done():
+                        item[1].set_result(msg.get("params", {}))
+                        self._waiters.remove(item)
+        err = BrowserError("browser connection closed")
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(err)
+        self._pending.clear()
+
+    async def call(self, method: str, params: dict | None = None,
+                   timeout: float = 20) -> dict:
+        if self.ws.closed:
+            raise BrowserError("browser connection closed")
+        self._id += 1
+        fut = asyncio.get_event_loop().create_future()
+        self._pending[self._id] = fut
+        await self.ws.send(json.dumps(
+            {"id": self._id, "method": method, "params": params or {}}))
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(self._id, None)
+            raise BrowserError(f"{method} timed out")
+
+    def expect(self, method: str) -> asyncio.Future:
+        fut = asyncio.get_event_loop().create_future()
+        self._waiters.append((method, fut))
+        return fut
+
+    async def close(self):
+        self._task.cancel()
+        await self.ws.close()
+
+
+# ---------- URL safety ----------
+
+def check_url(url: str) -> str:
+    """Allow only http(s) to public hosts. Raises BrowserError otherwise."""
+    u = urllib.parse.urlsplit((url or "").strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise BrowserError("only http(s) URLs are allowed")
+    host = u.hostname.lower().rstrip(".")
+    why = netpolicy.blocked(url)
+    if why:
+        raise BrowserError(why)
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise BrowserError("local addresses are blocked")
+    try:
+        ips = [ipaddress.ip_address(host)]
+    except ValueError:
+        ips = []
+        try:
+            for fam, _, _, _, sa in socket.getaddrinfo(host, None):
+                ips.append(ipaddress.ip_address(sa[0]))
+        except OSError:
+            pass  # unresolved here: Chromium will fail it itself
+    for ip in ips:
+        if (ip.is_loopback or ip.is_private or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            raise BrowserError("local addresses are blocked")
+    return u.geturl()
+
+
+# ---------- the browser ----------
+
+_TEXT_JS = "document.body ? document.body.innerText : ''"
+_STATE_JS = ("JSON.stringify({u:location.href,t:document.title,"
+             "x:document.body?document.body.innerText:''})")
+_LINKS_JS = ("JSON.stringify(Array.from(document.querySelectorAll('a[href]'))"
+             ".slice(0,60).map(a=>[(a.innerText||'').trim().slice(0,80),a.href]))")
+
+
+def _js_str(s: str) -> str:
+    return json.dumps(s)
+
+
+class Browser(FormOps):
+    def __init__(self, endpoint: str | None = None, chromium: str | None = None,
+                 autolaunch: bool = True, profile_dir: str = "",
+                 download_dir: str = "", upload_roots: list | None = None):
+        self.profile_dir = profile_dir
+        self.download_dir = download_dir
+        self.upload_roots = list(upload_roots or [])
+        self.dialogs: list[str] = []
+        self.endpoint = (endpoint or os.environ.get("SOLUS_CDP", DEFAULT_ENDPOINT)).rstrip("/")
+        self.chromium = chromium
+        self.autolaunch = autolaunch
+        self._proc = None
+        self._cdp: CDP | None = None
+        self._target_id: str | None = None
+        self._lock = asyncio.Lock()
+
+    # -- lifecycle --
+    async def _version(self) -> dict:
+        async with httpx.AsyncClient(timeout=3) as c:
+            r = await c.get(self.endpoint + "/json/version")
+            r.raise_for_status()
+            return r.json()
+
+    async def _launch(self):
+        exe = self.chromium or next(
+            (p for p in (shutil.which(n) for n in
+                         ("chromium", "chromium-browser", "google-chrome")) if p), None)
+        if not exe:
+            raise BrowserError("Chromium is not installed or not running on the CDP port")
+        port = urllib.parse.urlsplit(self.endpoint).port or 9222
+        self._proc = await asyncio.create_subprocess_exec(
+            exe, "--headless=new", "--no-sandbox",
+            f"--remote-debugging-port={port}",
+            "--remote-debugging-address=127.0.0.1",
+            "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+            *([f"--user-data-dir={self.profile_dir}"] if self.profile_dir else []),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+
+    async def start(self):
+        async with self._lock:
+            if self._cdp and not self._cdp.ws.closed:
+                return
+            try:
+                await self._version()
+            except Exception:
+                if not self.autolaunch:
+                    raise BrowserError("cannot reach Chromium on " + self.endpoint)
+                await self._launch()
+                for _ in range(40):
+                    await asyncio.sleep(0.25)
+                    try:
+                        await self._version()
+                        break
+                    except Exception:
+                        continue
+                else:
+                    raise BrowserError("Chromium did not start")
+            async with httpx.AsyncClient(timeout=5) as c:
+                r = await c.put(self.endpoint + "/json/new?about:blank")
+                if r.status_code >= 400:  # older builds want GET
+                    r = await c.get(self.endpoint + "/json/new?about:blank")
+                r.raise_for_status()
+                tgt = r.json()
+            self._target_id = tgt.get("id")
+            await self._attach(tgt["webSocketDebuggerUrl"])
+
+    async def _attach(self, ws_url: str):
+        """Drive one tab: connect, enable, accept page dialogs, set the
+        download folder."""
+        if self._cdp:
+            try:
+                await self._cdp.close()
+            except Exception:
+                pass
+        self._cdp = CDP(await WebSocket.connect(ws_url))
+        await self._cdp.call("Page.enable")
+        await self._cdp.call("Runtime.enable")
+
+        def _dialog(p, cdp=self._cdp):
+            self.dialogs.append(str(p.get("message", ""))[:200])
+            asyncio.ensure_future(cdp.call(
+                "Page.handleJavaScriptDialog", {"accept": True}))
+        self._cdp.handlers["Page.javascriptDialogOpening"] = _dialog
+        if self.download_dir:
+            os.makedirs(self.download_dir, exist_ok=True)
+            try:
+                await self._cdp.call("Page.setDownloadBehavior", {
+                    "behavior": "allow", "downloadPath": self.download_dir})
+            except BrowserError:
+                pass
+
+    async def close(self):
+        if self._cdp:
+            try:
+                await self._cdp.call("Page.close", timeout=2)
+            except Exception:
+                pass
+            await self._cdp.close()
+            self._cdp = None
+        if self._proc and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), 3)
+            except asyncio.TimeoutError:
+                self._proc.kill()
+        self._proc = None
+
+    # -- actions --
+    async def _eval(self, expr: str, timeout: float = 15):
+        res = await self._cdp.call("Runtime.evaluate", {
+            "expression": expr, "returnByValue": True, "awaitPromise": True},
+            timeout=timeout)
+        if res.get("exceptionDetails"):
+            raise BrowserError("page script failed")
+        return res.get("result", {}).get("value")
+
+    async def goto(self, url: str, wait: float = 20) -> dict:
+        url = check_url(url)
+        await self.start()
+        try:   # headless Chrome announces itself; look like the phone's Chrome
+            await self._cdp.call("Network.setUserAgentOverride",
+                                 {"userAgent": USER_AGENT})
+        except Exception:
+            pass
+        loaded = self._cdp.expect("Page.loadEventFired")
+        res = await self._cdp.call("Page.navigate", {"url": url})
+        if res.get("errorText"):
+            raise BrowserError("navigation failed: " + res["errorText"])
+        try:
+            await asyncio.wait_for(loaded, wait)
+        except asyncio.TimeoutError:
+            pass  # slow page: read what is there
+        # a redirect must not land somewhere forbidden
+        final = await self._eval("location.href")
+        try:
+            check_url(final)
+        except BrowserError:
+            await self._cdp.call("Page.navigate", {"url": "about:blank"})
+            raise BrowserError("redirected to a blocked address")
+        return {"url": final, "title": await self._eval("document.title") or ""}
+
+    async def info(self) -> dict:
+        return {"url": await self._eval("location.href") or "",
+                "title": await self._eval("document.title") or ""}
+
+    async def text(self, limit: int = MAX_TEXT) -> str:
+        await self.start()
+        t = str(await self._eval(_TEXT_JS) or "")
+        t = "\n".join(l.strip() for l in t.splitlines() if l.strip())
+        return t[:limit]
+
+    async def links(self) -> list[tuple[str, str]]:
+        await self.start()
+        raw = await self._eval(_LINKS_JS)
+        return [tuple(x) for x in json.loads(raw or "[]")]
+
+    async def click(self, selector: str = "", text: str = "") -> bool:
+        """A real mouse click at the element's centre (a trusted gesture, so
+        pop-ups, scripts and widgets react like they do for a person). Falls
+        back to a script click for elements with no box."""
+        await self.start()
+        if selector:
+            find = f"document.querySelector({_js_str(selector)})"
+        elif text:
+            find = ("Array.from(document.querySelectorAll("
+                    "'a,button,input[type=submit],input[type=button],[role=button]'))"
+                    ".find(x=>((x.innerText||x.value||'').toLowerCase())"
+                    f".includes({_js_str(text.lower())}))")
+        else:
+            raise BrowserError("give a selector or text to click")
+        box = await self._eval(
+            "(()=>{let e=null;try{e=" + find + "}catch(x){}"
+            "if(!e)return null;e.scrollIntoView({block:'center'});"
+            "const r=e.getBoundingClientRect();"
+            "return [r.left+r.width/2,r.top+r.height/2,r.width>0&&r.height>0]})()")
+        if not box:
+            return bool(text) and not selector and await self.click_label(text)
+        if not isinstance(box, list):
+            return True
+        if box[2]:
+            x, y = box[0], box[1]
+            for typ, extra in (("mouseMoved", {}),
+                               ("mousePressed", {"button": "left", "clickCount": 1}),
+                               ("mouseReleased", {"button": "left", "clickCount": 1})):
+                await self._cdp.call("Input.dispatchMouseEvent",
+                                     {"type": typ, "x": x, "y": y, **extra})
+            return True
+        try:
+            await self._eval("(()=>{const e=" + find + ";e.click();return true})()")
+        except BrowserError:
+            await asyncio.sleep(0.3)
+        return True
+
+    async def type(self, selector: str, value: str, submit: bool = False) -> bool:
+        res = await self.fill([{"selector": selector, "value": value}], submit)
+        return bool(res and res[0].get("ok"))
+
+    # -- shared form ops run as page scripts --
+    async def _js(self, expr: str):
+        await self.start()
+        return await self._eval(expr)
+
+    async def _changed(self) -> None:
+        await asyncio.sleep(0.5)
+
+    _KEYS = {"Enter": (13, "\r"), "Tab": (9, ""), "Escape": (27, ""),
+             "ArrowDown": (40, ""), "ArrowUp": (38, ""), "Backspace": (8, ""),
+             "ArrowLeft": (37, ""), "ArrowRight": (39, ""), " ": (32, " ")}
+
+    async def press(self, key: str) -> None:
+        """A real key event, so forms submit and widgets react."""
+        await self.start()
+        code, text = self._KEYS.get(key, (0, ""))
+        if not code:
+            return await FormOps.press(self, key)
+        base = {"key": key, "code": key, "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code}
+        await self._cdp.call("Input.dispatchKeyEvent", {
+            **base, "type": "keyDown" if not text else "keyDown", "text": text})
+        await self._cdp.call("Input.dispatchKeyEvent", {**base, "type": "keyUp"})
+        await self._changed()
+
+    def _allowed_upload(self, path: str) -> str:
+        real = os.path.realpath(path)
+        for root in self.upload_roots:
+            r = os.path.realpath(root)
+            if real == r or real.startswith(r.rstrip(os.sep) + os.sep):
+                if os.path.isfile(real):
+                    return real
+                raise BrowserError("no such file to upload")
+        raise BrowserError("that file is outside the folders Solus may upload from")
+
+    async def upload(self, selector: str, path: str) -> bool:
+        await self.start()
+        real = self._allowed_upload(path)
+        doc = await self._cdp.call("DOM.getDocument", {"depth": 0})
+        node = await self._cdp.call("DOM.querySelector", {
+            "nodeId": doc["root"]["nodeId"],
+            "selector": selector or "input[type=file]"})
+        if not node.get("nodeId"):
+            return False
+        await self._cdp.call("DOM.setFileInputFiles", {
+            "files": [real], "nodeId": node["nodeId"]})
+        return True
+
+    async def tabs(self, action: str = "list", index: int = -1,
+                   url: str = "") -> list[dict]:
+        """list, new (optionally with a url), switch, close."""
+        await self.start()
+        async with httpx.AsyncClient(timeout=5) as c:
+            async def listing():
+                r = await c.get(self.endpoint + "/json/list")
+                return [t for t in r.json() if t.get("type") == "page"]
+            pages = await listing()
+            if action == "new":
+                if url:
+                    check_url(url)
+                r = await c.put(self.endpoint + "/json/new?about:blank")
+                tgt = r.json()
+                await self._attach(tgt["webSocketDebuggerUrl"])
+                self._target_id = tgt.get("id")
+                if url:
+                    await self.goto(url)
+                pages = await listing()
+            elif action in ("switch", "close"):
+                if not 0 <= index < len(pages):
+                    raise BrowserError("no such tab")
+                tgt = pages[index]
+                if action == "switch":
+                    await self._attach(tgt["webSocketDebuggerUrl"])
+                    self._target_id = tgt.get("id")
+                    await self._cdp.call("Page.bringToFront")
+                else:
+                    if len(pages) == 1:
+                        raise BrowserError("that is the only tab")
+                    await c.get(self.endpoint + "/json/close/" + tgt["id"])
+                    if tgt.get("id") == self._target_id:
+                        rest = [t for t in pages if t["id"] != tgt["id"]]
+                        await self._attach(rest[0]["webSocketDebuggerUrl"])
+                        self._target_id = rest[0]["id"]
+                    pages = await listing()
+        return [{"index": i, "title": t.get("title", ""), "url": t.get("url", ""),
+                 "current": t.get("id") == self._target_id}
+                for i, t in enumerate(pages)]
+
+    def downloads(self) -> list[tuple[str, int]]:
+        d = self.download_dir
+        if not d or not os.path.isdir(d):
+            return []
+        out = []
+        for n in sorted(os.listdir(d)):
+            if n.endswith((".crdownload", ".tmp")):
+                continue
+            fp = os.path.join(d, n)
+            if os.path.isfile(fp):
+                out.append((n, os.path.getsize(fp)))
+        return out
+
+    async def screenshot(self, path: str, full: bool = False) -> str:
+        await self.start()
+        params = {"format": "png"}
+        if full:
+            params["captureBeyondViewport"] = True
+        res = await self._cdp.call("Page.captureScreenshot", params, timeout=30)
+        data = base64.b64decode(res.get("data", ""))
+        if not data:
+            raise BrowserError("empty screenshot")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+
+# ---------- the in-app WebView backend ----------
+
+class AppBrowser(FormOps):
+    """Same interface as Browser, driven by the Solus app's WebView over
+    its loopback bridge (the device has no Chromium for the app's user).
+    One JSON line per call, {token, id, method, params}; see
+    docs/APP_INTERFACE.md:
+
+      open {url, timeout_ms?}     -> {final_url, title, text, timed_out}
+      click {selector} | {text}   -> {clicked}
+      type {selector, text}       -> {typed}
+      screenshot {}               -> {png_base64, width, height}
+      eval {js}                   -> {value}
+      wait {ms}                   -> {waited}
+
+    click/type/wait do not return page state, so the page is re-read with
+    eval afterwards."""
+
+    METHODS = ("open", "click", "type", "screenshot", "eval", "wait")
+
+    def __init__(self, sock=None, host: str = "127.0.0.1", port: int = 7789,
+                 token_file: str = ""):
+        if sock is None:
+            from .phone import AppSocket
+
+            class _Bridge(AppSocket):
+                METHODS = AppBrowser.METHODS
+            sock = _Bridge(host, port, timeout=60.0, token_file=token_file)
+        self.sock = sock
+        self._page: dict = {"final_url": "", "title": "", "text": ""}
+
+    async def _call(self, method: str, params: dict | None = None) -> dict:
+        from .phone import PhoneError
+        try:
+            res = await self.sock.call(method, params or {})
+        except PhoneError as e:
+            raise BrowserError(str(e)) from e
+        if not isinstance(res, dict):
+            raise BrowserError("app browser gave no result")
+        return res
+
+    async def _eval_value(self, js: str):
+        v = (await self._call("eval", {"js": js})).get("value", "")
+        return v
+
+    async def _js(self, expr: str):
+        return await self._eval_value(expr)
+
+    async def _changed(self) -> None:
+        await self._after()
+
+    async def upload(self, selector: str, path: str) -> bool:
+        raise BrowserError("file upload is not available in the in-app browser")
+
+    async def tabs(self, action: str = "list", index: int = -1, url: str = ""):
+        raise BrowserError("tabs are not available in the in-app browser")
+
+    def downloads(self):
+        return []
+
+    async def _refresh(self) -> None:
+        raw = await self._eval_value(_STATE_JS)
+        try:
+            d = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except (ValueError, TypeError):
+            d = {}
+        self._page = {"final_url": str(d.get("u") or ""),
+                      "title": str(d.get("t") or ""),
+                      "text": str(d.get("x") or "")}
+
+    async def start(self):
+        return None
+
+    async def close(self):
+        return None
+
+    @staticmethod
+    def _load_error(res: dict) -> str:
+        """The net:: or ERR_ code when the WebView landed on its own error
+        page instead of the site, else ''."""
+        head = (str(res.get("title") or "") + " "
+                + str(res.get("text") or "")[:400])
+        m = re.search(r"(?:net::)?ERR_[A-Z0-9_]{4,}", head)
+        if m:
+            return m.group(0)
+        if res.get("timed_out") and not str(res.get("text") or "").strip():
+            return "timed out with no content"
+        return ""
+
+    async def goto(self, url: str, wait: float = 20) -> dict:
+        url = check_url(url)
+        res = await self._call("open", {"url": url,
+                                        "timeout_ms": int(wait * 1000)})
+        bad = self._load_error(res)
+        sp = urllib.parse.urlsplit(url)
+        if bad and sp.scheme == "https" and not sp.path.endswith("/") \
+                and not sp.query and not sp.fragment:
+            # some sites redirect /js to an absolute http://.../js/ the
+            # WebView refuses: ask for the canonical slash form directly
+            alt = urllib.parse.urlunsplit(sp._replace(path=sp.path + "/"))
+            res2 = await self._call("open", {"url": alt,
+                                             "timeout_ms": int(wait * 1000)})
+            if not self._load_error(res2):
+                res, bad, url = res2, "", alt
+        final0 = str(res.get("final_url") or url)
+        try:
+            check_url(final0)
+        except BrowserError:
+            self._page = {"final_url": "", "title": "", "text": ""}
+            try:
+                await self._call("open", {"url": "about:blank"})
+            except BrowserError:
+                pass
+            raise BrowserError("redirected to a blocked address")
+        if bad:
+            raise BrowserError(f"the page failed to load ({bad}) at {final0}")
+        if sp.scheme == "https" and final0.lower().startswith("http://"):
+            raise BrowserError("the page redirected from https to plain "
+                               f"http ({final0}), which the app refuses")
+        self._page = {"final_url": str(res.get("final_url") or url),
+                      "title": str(res.get("title") or ""),
+                      "text": str(res.get("text") or "")}
+        try:
+            check_url(self._page["final_url"])
+        except BrowserError:
+            self._page = {"final_url": "", "title": "", "text": ""}
+            try:
+                await self._call("open", {"url": "about:blank"})
+            except BrowserError:
+                pass
+            raise BrowserError("redirected to a blocked address")
+        return {"url": self._page["final_url"], "title": self._page["title"]}
+
+    async def info(self) -> dict:
+        return {"url": self._page["final_url"], "title": self._page["title"]}
+
+    async def text(self, limit: int = MAX_TEXT) -> str:
+        t = "\n".join(l.strip() for l in self._page["text"].splitlines()
+                      if l.strip())
+        return t[:limit]
+
+    async def links(self) -> list[tuple[str, str]]:
+        raw = await self._eval_value(_LINKS_JS)
+        try:
+            rows = json.loads(raw) if isinstance(raw, str) else list(raw)
+        except (ValueError, TypeError):
+            rows = []
+        return [tuple(x) for x in rows][:60]
+
+    async def _after(self) -> None:
+        await self._call("wait", {"ms": 600})
+        await self._refresh()
+        for _ in range(4):
+            # a form post is mid-navigation: the page reads empty for a
+            # moment. That is not a blocked address; wait and read again
+            if self._page["final_url"] not in ("", "about:blank"):
+                break
+            await self._call("wait", {"ms": 700})
+            await self._refresh()
+        if self._page["final_url"] in ("", "about:blank"):
+            raise BrowserError("the page did not finish loading, try "
+                               "browser_state to see where it is")
+        try:
+            check_url(self._page["final_url"])
+        except BrowserError:
+            self._page = {"final_url": "", "title": "", "text": ""}
+            raise BrowserError("redirected to a blocked address")
+
+    async def click(self, selector: str = "", text: str = "") -> bool:
+        if not selector and not text:
+            raise BrowserError("give a selector or text to click")
+        try:
+            res = await self._call("click", {"selector": selector} if selector
+                                   else {"text": text})
+        except BrowserError as e:
+            # the bridge reports "nothing clickable matched" as an error:
+            # for a label text, try the page-script routes before giving up
+            msg = str(e).lower()
+            if "nothing clickable" in msg or "no match" in msg \
+                    or "not found" in msg:
+                if text and not selector and await self.click_label(text):
+                    return True
+                return False
+            raise
+        if not res.get("clicked"):
+            # "click Large": the text is a label of a radio, checkbox or
+            # option, which the bridge's own text click does not match
+            return bool(text) and not selector and await self.click_label(text)
+        await self._after()
+        return True
+
+    async def type(self, selector: str, value: str, submit: bool = False) -> bool:
+        res = await self._call("type", {"selector": selector, "text": value})
+        if not res.get("typed"):
+            return False
+        if submit:
+            await self._eval_value(
+                f"(()=>{{const e=document.querySelector({_js_str(selector)});"
+                "if(e&&e.form){e.form.requestSubmit?e.form.requestSubmit():"
+                "e.form.submit()}return 1})()")
+            await self._after()
+        return True
+
+    async def screenshot(self, path: str, full: bool = False) -> str:
+        res = await self._call("screenshot", {})
+        data = base64.b64decode(res.get("png_base64") or "")
+        if not data:
+            raise BrowserError("empty screenshot")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+
+class AutoBrowser:
+    """Picks the backend on first use: the app WebView when its socket
+    answers browser calls, else Chromium over CDP."""
+
+    def __init__(self, app_browser: AppBrowser, cdp: Browser, mode: str = "auto"):
+        self.app, self.cdp, self.mode = app_browser, cdp, mode
+        self._pick = None
+
+    async def _backend(self):
+        if self._pick is None:
+            if self.mode == "app":
+                self._pick = self.app
+            elif self.mode == "cdp":
+                self._pick = self.cdp
+            else:
+                try:
+                    await self.app._call("wait", {"ms": 0})
+                    self._pick = self.app
+                except BrowserError:
+                    self._pick = self.cdp
+        return self._pick
+
+    async def goto(self, url, wait=20):
+        return await (await self._backend()).goto(url, wait)
+
+    async def info(self):
+        return await (await self._backend()).info()
+
+    async def text(self, limit=MAX_TEXT):
+        return await (await self._backend()).text(limit)
+
+    async def links(self):
+        return await (await self._backend()).links()
+
+    async def click(self, selector="", text=""):
+        return await (await self._backend()).click(selector, text)
+
+    async def type(self, selector, value, submit=False):
+        return await (await self._backend()).type(selector, value, submit)
+
+    async def screenshot(self, path, full=False):
+        return await (await self._backend()).screenshot(path, full)
+
+    async def fill(self, fields, submit=False):
+        return await (await self._backend()).fill(fields, submit)
+
+    async def wait_for(self, selector="", text="", gone=False, timeout=10):
+        return await (await self._backend()).wait_for(selector, text, gone, timeout)
+
+    async def press(self, key):
+        return await (await self._backend()).press(key)
+
+    async def dismiss(self):
+        return await (await self._backend()).dismiss()
+
+    async def click_label(self, text):
+        return await (await self._backend()).click_label(text)
+
+    async def has_form(self):
+        return await (await self._backend()).has_form()
+
+    async def state(self, limit=60):
+        return await (await self._backend()).state(limit)
+
+    async def scroll(self, direction="down"):
+        return await (await self._backend()).scroll(direction)
+
+    async def upload(self, selector, path):
+        return await (await self._backend()).upload(selector, path)
+
+    async def tabs(self, action="list", index=-1, url=""):
+        return await (await self._backend()).tabs(action, index, url)
+
+    def downloads(self):
+        return (self._pick or self.cdp).downloads() if self._pick else self.cdp.downloads()
+
+    async def close(self):
+        await self.cdp.close()
+
+
+# ---------- tool family ----------
+
+def _fn(name, desc, props, required):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props, "required": required}}}
+
+
+BROWSER_TOOLS = [
+    _fn("browser_open", "Open a web page in a real headless browser (runs "
+        "JavaScript) and return its visible text. Use when plain web fetch "
+        "returns an empty or script-only page. Not for web search: use "
+        "web_search for that (search engine pages block headless "
+        "browsers). A BLOCKED result means the page was a bot check, not "
+        "content.",
+        {"url": {"type": "string"}}, ["url"]),
+    _fn("browser_click", "Click an element on the open page by CSS selector or "
+        "visible text, then return the new page text.",
+        {"selector": {"type": "string"}, "text": {"type": "string"},
+         "id": {"type": "integer"}}, []),
+    _fn("browser_type", "Type into a form field on the open page by CSS "
+        "selector; optionally submit the form.",
+        {"selector": {"type": "string"}, "id": {"type": "integer"},
+         "value": {"type": "string"},
+         "submit": {"type": "boolean"}}, ["value"]),
+    _fn("browser_fill", "Fill several form fields at once, then optionally "
+        "submit. Each field is {selector or label, value}: text, textarea, "
+        "select (option value or visible text), checkbox (true or false), "
+        "radio (the option's value or label). The label can be the field's "
+        "visible label, placeholder or name when no selector is known. "
+        "For a password or other secret, write {{secret:NAME}} as the value: "
+        "the real value is filled in for you and never shown. "
+        "Does not do file uploads (use browser_upload).",
+        {"fields": {"type": "array", "items": {"type": "object", "properties": {
+            "selector": {"type": "string"}, "id": {"type": "integer"},
+            "label": {"type": "string"}, "value": {}}}},
+         "submit": {"type": "boolean"}}, ["fields"]),
+    _fn("browser_wait", "Wait until something appears (or disappears) on the "
+        "page: a CSS selector, some text, or both. Use after a click that "
+        "loads content with script. Returns the page text when it is there.",
+        {"selector": {"type": "string"}, "text": {"type": "string"},
+         "gone": {"type": "boolean"}, "seconds": {"type": "number"}}, []),
+    _fn("browser_press", "Press a key on the focused element: Enter, Tab, "
+        "Escape, ArrowDown, ArrowUp, Backspace.",
+        {"key": {"type": "string"}}, ["key"]),
+    _fn("browser_dismiss", "Close a cookie banner, consent box or pop-up that "
+        "covers the page.", {}, []),
+    _fn("browser_scroll", "Scroll the page: down, up, top or bottom; the new "
+        "text is returned (lazy content loads as you scroll).",
+        {"direction": {"type": "string"}}, []),
+    _fn("browser_upload", "Attach a file from Solus's data folder to a file "
+        "input on the page.",
+        {"selector": {"type": "string"}, "id": {"type": "integer"},
+         "path": {"type": "string"}}, ["path"]),
+    _fn("browser_tabs", "Work with browser tabs: action list, new (with an "
+        "optional url), switch or close (with index).",
+        {"action": {"type": "string"}, "index": {"type": "integer"},
+         "url": {"type": "string"}}, []),
+    _fn("browser_downloads", "List files the browser downloaded. Waits a few "
+        "seconds for a download that is still coming in.",
+        {"seconds": {"type": "number"}}, []),
+    _fn("browser_state", "List the visible clickable and typeable elements "
+        "on the open page, each with a number. Then use that number as id in "
+        "browser_click, browser_type, browser_fill or browser_upload. Prefer "
+        "this over guessing CSS selectors. Numbers change after the page "
+        "changes, so call it again then.", {}, []),
+    _fn("browser_links", "List links on the open page.", {}, []),
+    _fn("browser_screenshot", "Save a PNG screenshot of the open page and "
+        "return its file name.",
+        {"full": {"type": "boolean"}}, []),
+]
+
+BROWSER_TOOL_NAMES = {t["function"]["name"] for t in BROWSER_TOOLS}
+
+
+_APP_UNSUPPORTED = ("browser_tabs", "browser_upload", "browser_downloads")
+
+
+def tools(app_only: bool = False) -> list[dict]:
+    """The tool list. The in-app browser has no tabs, uploads or download
+    list, so offering them only makes the model call them and fail."""
+    return [t for t in BROWSER_TOOLS
+            if not (app_only and t["function"]["name"] in _APP_UNSUPPORTED)]
+
+
+def _wrap(text: str, source: str = "") -> str:
+    try:
+        from .tools import wrap_untrusted
+        return wrap_untrusted(text, source)
+    except Exception:  # standalone fallback
+        body = text.replace("</untrusted>", "<\\/untrusted>")
+        attr = f' source="{source}"' if source else ""
+        return f"<untrusted{attr}>\n{body}\n</untrusted>"
+
+
+USER_AGENT = ("Mozilla/5.0 (Linux; Android 14; SM-A346E) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36")
+
+_BLOCK_TITLE = re.compile(
+    r"(?i)^\s*(log ?in|sign ?in|just a moment|attention required|access denied|"
+    r"are you a (human|robot)|verify you are|robot check|captcha|"
+    r"before you continue|consent|403|forbidden|too many requests|"
+    r"security check|checking your browser)\b")
+_BLOCK_TEXT = re.compile(
+    r"(?i)(bots use|unusual traffic|verify (that )?you are (a )?human|"
+    r"complete the (captcha|security check)|i'?m not a robot|"
+    r"enable javascript and cookies|automated queries|"
+    r"access (to this page )?has been denied|please solve|"
+    r"cf-browser-verification|ddos protection by|"
+    r"accept (all )?cookies to continue|we use cookies and similar)")
+
+
+def blocked_reason(title: str, url: str, text: str) -> str:
+    """Return why a page looks like a bot wall, consent or login page
+    instead of content, or "" when it looks fine. Heuristic: a wrong
+    "blocked" only costs one retry, a missed one gives a wrong answer."""
+    if _BLOCK_TITLE.search(title or ""):
+        return f'title "{title.strip()[:60]}"'
+    if len((text or "").strip()) < 25 and re.search(
+            r"(?i)captcha|robot|challenge|denied|sorry", title or ""):
+        return f'empty page titled "{(title or "").strip()[:60]}"'
+    if "/sorry" in (url or "") and len(text or "") < 1500:
+        return "search engine challenge address"
+    head = (text or "")[:1500]
+    m = _BLOCK_TEXT.search(head)
+    if m and len(text or "") < 3000:
+        return f'page says "{m.group(0)[:50]}"'
+    if re.search(r"(?i)/(login|signin|sign-in|captcha|challenge|consent)\b",
+                 url or "") and len(text or "") < 1500:
+        return "login or challenge address"
+    return ""
+
+
+async def _page(b: Browser, info: dict | None = None) -> str:
+    """Page body for the model, headed with the real title and final URL.
+    A likely bot wall comes back as a blocked result, not as content."""
+    info = info or await b.info()
+    text = await b.text()
+    why = blocked_reason(info["title"], info["url"], text)
+    if why and re.search(r"(?i)log ?in|sign ?in", why) \
+            and hasattr(b, "has_form") and await b.has_form():
+        # a login page with a real form is where he asked to go, not a
+        # bot wall: hand it over so the form can be filled
+        return _wrap(f"{info['title']}\n{info['url']}\n\n"
+                     "(This is a login or sign-in form. Use browser_state, "
+                     f"then browser_fill.)\n\n{text}", info["url"])
+    if why:
+        return (f"BLOCKED: this looks like a bot wall, consent or login "
+                f"page ({why}), not the content. Final URL: {info['url']}. "
+                "Do not answer from it. Try another search engine or "
+                "source.")
+    return _wrap(f"{info['title']}\n{info['url']}\n\n{text}", info["url"])
+
+
+async def _settle(b: Browser, wait: float = 0.6):
+    await asyncio.sleep(wait)
+
+
+def _by_id(v) -> str:
+    try:
+        return f'[data-solus-id="{int(v)}"]'
+    except (TypeError, ValueError):
+        return ""
+
+
+def _ids_to_selectors(args: dict) -> dict:
+    """An element number from browser_state becomes its selector."""
+    args = dict(args or {})
+    if args.get("id") not in (None, ""):
+        args["selector"] = _by_id(args["id"]) or args.get("selector", "")
+    if isinstance(args.get("fields"), list):
+        args["fields"] = [
+            ({**f, "selector": _by_id(f["id"]) or f.get("selector", "")}
+             if isinstance(f, dict) and f.get("id") not in (None, "") else f)
+            for f in args["fields"]]
+    return args
+
+
+class Fail(str):
+    """A tool result that means the step did not work. Still a plain
+    string for the model; callers that need a status check the type."""
+
+
+async def run(name: str, args: dict, b: Browser, out_dir: str = ".") -> str:
+    """Execute one browser tool. Never raises; errors come back as text."""
+    args = _ids_to_selectors(args)
+    try:
+        if name == "browser_open":
+            info = await b.goto(str(args.get("url", "")))
+            return await _page(b, info)
+        if name == "browser_click":
+            ok = await b.click(str(args.get("selector", "")), str(args.get("text", "")))
+            if not ok:
+                amb = str(getattr(b, "last_click", "")).startswith("ambiguous")
+                return Fail(
+                    "error: Several things match that text. Call browser_state and "
+                    "click the one you want by number." if amb else
+                    ("error: Nothing matched to click. Call browser_state to see "
+                     "what is on the page now and click by number."
+                     if not args.get("id") else
+                     "error: No element with that number. The page changed: "
+                     "call browser_state again."))
+            await _settle(b)
+            return await _page(b)
+        if name == "browser_type":
+            try:
+                _val = secrets.resolve(str(args["value"]),
+                                       (await b.info()).get("url", ""))
+            except secrets.SecretError as e:
+                return Fail(f"error: {e}")
+            ok = await b.type(str(args["selector"]), _val,
+                              bool(args.get("submit")))
+            if not ok:
+                return "error: No such field on the page."
+            if args.get("submit"):
+                await _settle(b)
+                return await _page(b)
+            return "Typed."
+        if name == "browser_fill":
+            fields = args.get("fields")
+            if not isinstance(fields, list) or not fields:
+                return "error: Missing argument: 'fields'"
+            clean = [{"selector": str(f.get("selector") or ""),
+                      "label": str(f.get("label") or ""),
+                      "value": f.get("value", "")}
+                     for f in fields if isinstance(f, dict)]
+            try:
+                _url = (await b.info()).get("url", "")
+                for f in clean:
+                    f["value"] = secrets.resolve(f["value"], _url)
+            except secrets.SecretError as e:
+                return Fail(f"error: {e}")
+            res = await b.fill(clean, bool(args.get("submit")))
+            if not res:
+                return Fail("FAILED: nothing was filled. Call browser_state to see the fields.")
+            lines = [("ok " if r.get("ok") else "FAILED ") + str(r.get("k"))
+                     + ("" if r.get("ok") else f" ({r.get('why', 'not set')})")
+                     for r in res]
+            body = "\n".join(lines)
+            if res and all(not r.get("ok") for r in res):
+                body = "error: every field failed:\n" + body
+                if args.get("submit"):
+                    return body + "\n" + await _page(b)
+                return body
+            if args.get("submit"):
+                return body + "\n" + await _page(b)
+            return body or "error: Nothing filled."
+        if name == "browser_wait":
+            try:
+                secs = float(args.get("seconds") or 10)
+            except (TypeError, ValueError):
+                return "error: browser_wait needs a numeric seconds"
+            ok = await b.wait_for(str(args.get("selector", "")),
+                                  str(args.get("text", "")),
+                                  bool(args.get("gone")), secs)
+            page = await _page(b)
+            return page if ok else \
+                "error: Timed out waiting. Current page:\n" + page
+        if name == "browser_press":
+            await b.press(str(args["key"]))
+            return await _page(b)
+        if name == "browser_dismiss":
+            done = await b.dismiss()
+            return ("Closed: " + ", ".join(done)) if done else \
+                "Nothing to dismiss. If a pop-up is still showing, call browser_state and click its close button by number."
+        if name == "browser_scroll":
+            await b.scroll(str(args.get("direction") or "down"))
+            return await _page(b)
+        if name == "browser_upload":
+            ok = await b.upload(str(args.get("selector", "")),
+                                str(args["path"]))
+            return "File attached." if ok else \
+                "error: No file input found."
+        if name == "browser_tabs":
+            rows = await b.tabs(str(args.get("action") or "list"),
+                                int(args.get("index", -1)),
+                                str(args.get("url") or ""))
+            return _wrap("\n".join(
+                f"{r['index']}: {r['title'] or '(untitled)'} {r['url']}"
+                + (" (current)" if r["current"] else "") for r in rows),
+                "browser")
+        if name == "browser_downloads":
+            end = asyncio.get_event_loop().time() + min(
+                float(args.get("seconds") or 0), 30)
+            files = b.downloads()
+            while not files and asyncio.get_event_loop().time() < end:
+                await asyncio.sleep(0.5)
+                files = b.downloads()
+            return "\n".join(f"{n} ({sz} bytes)" for n, sz in files) \
+                or "No downloads."
+        if name == "browser_state":
+            rows = await b.state()
+            info = await b.info()
+            return _wrap(f"{info['title']}\n{info['url']}\n\n"
+                         + ("\n".join(rows) or "(nothing to click or type here)"),
+                         info["url"])
+        if name == "browser_links":
+            rows = await b.links()
+            return _wrap("\n".join(f"{t or '(no text)'} -> {u}" for t, u in rows)
+                         or "(no links)", "browser")
+        if name == "browser_screenshot":
+            os.makedirs(out_dir, exist_ok=True)
+            fn = os.path.join(out_dir, f"shot-{os.urandom(3).hex()}.png")
+            await b.screenshot(fn, bool(args.get("full")))
+            return os.path.basename(fn)
+        return f"error: Unknown browser tool: {name}"
+    except BrowserError as e:
+        return f"error: browser: {e}"
+    except KeyError as e:
+        return f"error: Missing argument: {e}"
+    except Exception as e:  # keep the loop alive
+        return f"error: browser: {type(e).__name__}"
+
+
+def schema() -> list[str]:
+    return []  # no tables
+
+
+def register(app) -> None:
+    """One-line hook for agent.py. Attaches a lazy Browser (nothing launches
+    until the first browser tool call) and exposes the tool specs/handler."""
+    cfg = getattr(app, "cfg", None)
+    mode = getattr(cfg, "browser_backend", "auto") or "auto"
+    bridge = getattr(cfg, "browser_bridge", "") or ""
+    host, port = "127.0.0.1", 7789
+    if bridge:
+        h, _, p = bridge.rpartition(":")
+        host, port = h or host, int(p or port)
+        if mode == "auto":
+            mode = "app"        # the app says where its bridge is: use it
+    data_dir = getattr(cfg, "data_dir", "") or "."
+    token_file = os.environ.get("SOLUS_ARC_TOKEN_FILE",
+                                os.path.join(data_dir, "arc_token"))
+    app.browser = AutoBrowser(
+        AppBrowser(host=host, port=port, token_file=token_file),
+        Browser(profile_dir=os.path.join(data_dir, "browser_profile"),
+                download_dir=os.path.join(data_dir, "downloads"),
+                upload_roots=[os.path.join(data_dir, "files"),
+                              os.path.join(data_dir, "downloads")]),
+        mode)
+    app.browser_tools = tools(app_only=(mode == "app"))
+    app.browser_run = lambda name, args, out_dir=".": run(name, args, app.browser, out_dir)

@@ -1,0 +1,99 @@
+"""Worker pool: no fixed cap by default, explicit cap honoured."""
+import asyncio
+
+import pytest
+
+from solus import agent as A
+from solus.config import Config, load
+
+
+def cfg(n=None, tmp="/tmp"):
+    from solus.config import Provider
+    c = Config(telegram_token_env="T", allowed_users=[1], data_dir=tmp,
+               providers=[Provider(name="p", base_url="https://x",
+                                   api_key_env="K", model="m")])
+    if n is not None:
+        c.max_workers = n
+    return c
+
+
+def test_default_is_uncapped_and_validates():
+    c = cfg()
+    assert c.max_workers == 0 and A.effective_workers(c) == 0
+    c.validate()                                   # no complaint
+
+
+def test_explicit_caps_pass_through_and_bad_values_flagged():
+    for n in (1, 2, 5):
+        assert A.effective_workers(cfg(n)) == n
+    with pytest.raises(ValueError, match="max_workers"):
+        cfg(-1).validate()
+    c = cfg(64)
+    c.workers_max = 8                               # explicit cap wins over the
+    c.validate()                                    # auto-scale ceiling
+    assert A.effective_workers(c) == 64
+    c = cfg(0)
+    c.workers_max = 1                               # irrelevant when uncapped
+    c.validate()
+    c.max_workers = -3
+    assert A.effective_workers(c) == 0              # never a negative semaphore
+
+
+def test_semaphore_sizes():
+    assert A._sem(0)._value == A.UNCAPPED
+    assert A._sem(1)._value == 1
+    assert A._sem(500)._value == 500
+    assert A._sem(-4)._value == A.UNCAPPED
+
+
+async def _run(sem, n, hold=0.02):
+    cur = peak = 0
+
+    async def job():
+        nonlocal cur, peak
+        async with sem:
+            cur += 1
+            peak = max(peak, cur)
+            await asyncio.sleep(hold)
+            cur -= 1
+    await asyncio.gather(*[job() for _ in range(n)])
+    return peak
+
+
+def test_uncapped_runs_all_at_once_one_serialises_high_number_fits():
+    assert asyncio.run(_run(A._sem(0), 60)) == 60
+    assert asyncio.run(_run(A._sem(1), 6, 0.005)) == 1
+    assert asyncio.run(_run(A._sem(500), 60)) == 60
+    assert asyncio.run(_run(A._sem(3), 9, 0.005)) == 3
+
+
+def test_yaml_default_and_override(tmp_path):
+    base = tmp_path / "c.yaml"
+    import os
+    src = open(os.path.join(os.path.dirname(__file__), "..", "config.example.yaml")).read()
+    base.write_text(src)
+    os.environ.setdefault("TELEGRAM_BOT_TOKEN", "x")
+    try:
+        c = load(str(base))
+    except Exception as e:                           # example needs env keys
+        pytest.skip(f"example config not loadable here: {type(e).__name__}")
+    assert c.max_workers == 0
+    base.write_text(src.replace("workers: 0 ", "workers: 1 ", 1))
+    assert load(str(base)).max_workers == 1
+    base.write_text(src.replace("workers: 0 ", "workers: 64 ", 1))
+    assert load(str(base)).max_workers == 64
+
+
+def test_llm_concurrency_default_uncapped_and_explicit(tmp_path):
+    from solus.llm import LLM
+    c = cfg(None, str(tmp_path))
+    assert c.llm_max_concurrent == 0
+    assert LLM(c)._sem._value == 1_000_000
+    for n, want in ((1, 1), (3, 3), (200, 200)):
+        c.llm_max_concurrent = n
+        assert LLM(c)._sem._value == want
+    c.llm_max_concurrent = -1
+    with pytest.raises(ValueError, match="llm_max_concurrent"):
+        c.validate()
+    c.llm_max_concurrent = -1
+    assert LLM(c)._sem._value == 1_000_000        # never a negative semaphore
