@@ -121,6 +121,10 @@ def make_cfg(tmp_path, providers, **kw):
     # immediate turn; the burst/chain tests set their own windows
     kw.setdefault("burst_debounce", 0.0)
     kw.setdefault("chain_hold", 0.0)
+    # no live network search in tests: the provider chain stays off so
+    # engine-mock tests hit their own fake, never the real ddgs/keenable
+    kw.setdefault("web_search_ddgs_enabled", False)
+    kw.setdefault("web_search_keenable_url", "")
     return Config(
         telegram_token_env="X", allowed_users=[1], providers=providers,
         data_dir=str(tmp_path), max_workers=2, reminder_poll=1,

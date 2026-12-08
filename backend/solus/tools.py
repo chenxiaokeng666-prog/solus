@@ -1085,7 +1085,7 @@ async def _web_search_core(args, ctx, app):
         ctx.searches = getattr(ctx, "searches", 0) + 1
     query = " ".join(str(args["query"]).split())
     key = query.lower()
-    ttl = ctx.cfg.web_search_cache_ttl_s
+    ttl = ctx.cfg.web_search_cache_ttl_s if ctx is not None else 1800
     hit = _SEARCH_CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
@@ -1121,6 +1121,8 @@ async def _web_search_uncached(args, ctx, app, key):
     # never the only path
     try:
         from .search import SearchDown, chain_search
+        if ctx is None:
+            raise SearchDown("no ctx")
         lines, provider = await chain_search(query, ctx.cfg)
         lines, note = rank_results(query, lines)
         out = ((note + "\n") if note else "") + UNTRUSTED_PRE \
