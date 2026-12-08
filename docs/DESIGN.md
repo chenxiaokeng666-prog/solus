@@ -53,11 +53,13 @@ How Solus should act, tested as behaviors by the dogfood tester. Status is the h
 | Behavior | Status |
 | --- | --- |
 | Immediate light acknowledgment of every message, full answer when ready | Landed (reaction first), to be re-verified end to end |
-| Fragment chains stitched into one instruction before acting | In test |
+| Fragment chains stitched into one instruction before acting | Landed: debounce matches typing cadence (burst_debounce 2s), an unfinished chain holds for the next fragment (chain_hold 8s, chain_max_hold 90s, both configurable), one stitched turn answers the completed thought |
 | Work loops keep running until told to stop (goals, watches, schedules) | Landed for goals and schedules; worker loops need a check |
 | Claims only after verification, tested before "done" | Partly: the weak-source gate and file checks exist; the worker verify step is queued |
 | No routine chatter; interrupt only for decisions, blockers, real results | Partly landed, needs an audit of every unprompted send |
 | Mid-task steering redirects running work to the latest instruction | In test |
+| Facts the owner states land once, with their message id | Landed: reworded duplicates collapse (48h containment dedupe), every fact carries source_message_id |
+| Owner-explicit saves of personal codes | Landed, owner-approved 2026-12-08: when the owner's current turn says remember/save/note/store/keep/don't forget, even secret-shaped text is stored as confirmed. Workers and unprompted tool saves still refuse; extraction refusal is scoped to the secret-shaped sentence so adjacent facts survive; egress scans are unchanged, stored secrets never leave in replies |
 
 ## 4. Deployment: hosted sandbox
 
