@@ -118,6 +118,7 @@ def test_delegate_worker_file_delivery(tmp_path, monkeypatch):
         {"tool_calls": [("pdf", {"title": "Goa Trip",
                                  "body": "Day 1: Baga. Day 2: Fort Aguada.",
                                  "filename": "goa-trip.pdf"})]},
+        {"tool_calls": [("shell", {"command": "python3 -m pytest -q"})]},
         {"content": "Your 3-day Goa plan: Baga on day 1, Fort Aguada on day 2."},
     ])
     tg_srv = MockTelegramServer(["plan my Goa trip"])
@@ -130,7 +131,7 @@ def test_delegate_worker_file_delivery(tmp_path, monkeypatch):
                  providers=[Provider(name="p1", base_url=llm_srv.url,
                                      api_key_env="K1", model="m")],
                  data_dir=str(tmp_path), reminder_poll=1, auto_memory=False,
-                 heartbeat_minutes=0)
+                 heartbeat_minutes=0, burst_debounce=0.2, chain_hold=0.1)
     app = Solus(cfg, Store(cfg.data_dir), LLM(cfg),
                Telegram("x", [42]))
 

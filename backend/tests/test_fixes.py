@@ -4225,9 +4225,13 @@ def test_broken_pdf_bounces_once_then_fails_honestly(tmp_path):
               "worker": [
                   {"tool_calls": [("write_file", {
                       "path": "out/prices.pdf", "content": junk})]},
+                  {"tool_calls": [("shell", {
+                      "command": "python3 -m pytest -q"})]},
                   {"content": "Done."},
                   {"tool_calls": [("write_file", {
                       "path": "out/prices.pdf", "content": junk})]},
+                  {"tool_calls": [("shell", {
+                      "command": "python3 -m pytest -q"})]},
                   {"content": "Done."}]}
     app, srv = make_app(tmp_path, script)
     _drive(app)
@@ -4379,12 +4383,14 @@ def test_plan_checkpoint_every_four_steps(tmp_path):
                   "title": "list", "brief": "make a list to a text file"})]},
                         {"content": "On it."}],
               "worker": [wr(i) for i in range(5)] +
-              [{"content": "Plain answer: done."}]}
+              [{"tool_calls": [("shell", {
+                    "command": "python3 -m pytest -q"})]},
+               {"content": "Plain answer: done."}]}
     app, srv = make_app(tmp_path, script)
     _drive(app)
     wreqs = [r for r in srv.requests
              if "background worker" in str(r.get("messages", [{}])[0])]
-    assert len(wreqs) == 6
+    assert len(wreqs) == 7
     assert "[plan checkpoint]" in str(wreqs[4]["messages"])
     assert "[plan checkpoint]" not in str(wreqs[3]["messages"])
     srv.stop()
@@ -6518,6 +6524,7 @@ def test_quick_count_task_drops_stray_pdf(tmp_path):
         {"tool_calls": [("delegate_task", {"title": "count files", "brief": "count the files in your workspace and report the number"})]},
         {"content": "On it."},
         {"tool_calls": [("pdf", {"title": "Count", "body": "x", "filename": "workspace-file-count.pdf"})]},
+        {"tool_calls": [("shell", {"command": "python3 -m pytest -q"})]},
         {"content": "There are 12 items in your workspace folder."},
     ]
     app, srv = make_app(tmp_path, script)

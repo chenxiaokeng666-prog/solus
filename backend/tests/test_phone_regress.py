@@ -1085,6 +1085,7 @@ def test_compound_worker_makes_no_summary_pdf_and_replies_in_text(tmp_path):
     script = _delegate_script("Oldest pdf summary", ask, [
         {"tool_calls": [("pdf", {"title": "Summary", "body": "x" * 1500,
                                  "filename": "oldest-summary.pdf"})]},
+        {"tool_calls": [("shell", {"command": "python3 -m pytest -q"})]},
         {"content": "The oldest is old.pdf. It says hello."}])
     app, srv = make_app(tmp_path, script)
     _record(app)
