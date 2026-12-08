@@ -116,11 +116,15 @@ class FakeTG:
         return b"\xff\xd8\xff"  # fake jpeg
 
 
-def make_cfg(tmp_path, providers):
+def make_cfg(tmp_path, providers, **kw):
+    # stitching off by default in tests: direct handle() callers expect an
+    # immediate turn; the burst/chain tests set their own windows
+    kw.setdefault("burst_debounce", 0.0)
+    kw.setdefault("chain_hold", 0.0)
     return Config(
         telegram_token_env="X", allowed_users=[1], providers=providers,
         data_dir=str(tmp_path), max_workers=2, reminder_poll=1,
-        auto_memory=False)
+        auto_memory=False, **kw)
 
 
 def make_app(tmp_path, script, two_providers=False):
@@ -1597,7 +1601,7 @@ def test_burst_second_message_not_held(tmp_path):
         await asyncio.sleep(0.3)   # slow turn in progress
 
     async def main():
-        app.handle = fake_handle
+        app._turn = fake_handle
         await app._route({"text": "one", "message_id": 1})
         await asyncio.sleep(0.15)          # first flush fired, turn busy
         await app._route({"text": "two", "message_id": 2})
@@ -1619,7 +1623,7 @@ def test_burst_rapid_texts_still_merge(tmp_path):
         handled.append(item["text"])
 
     async def main():
-        app.handle = fake_handle
+        app._turn = fake_handle
         await app._route({"text": "one", "message_id": 1})
         await app._route({"text": "two", "message_id": 2})
         await asyncio.sleep(0.2)

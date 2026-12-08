@@ -952,6 +952,13 @@ class Store:
                 if rt and (nt in rt or rt in nt) and (
                         min(len(nt), len(rt)) / max(len(nt), len(rt)) > 0.6
                         or min(len(nt), len(rt)) >= 15):
+                    if nt == rt:
+                        return None      # exact restatement still collapses
+                    if source in ("app", "chat"):
+                        # the owner's own words are a correction, never a
+                        # duplicate: his wording supersedes the live row
+                        supersede_old = r["id"]
+                        break
                     if len(nt) > len(rt) and rt in nt:
                         # the longer wording carries more (a cancellation,
                         # an elaboration): it wins, the short row is

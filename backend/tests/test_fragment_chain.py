@@ -103,8 +103,9 @@ def test_stop_bypasses_chain_hold(tmp_path):
         await asyncio.sleep(0.6)
     run(go())
     calls = _calls_with(srv, "gate code")
-    # the held chain flushed (with the follow-up) instead of holding 5s
-    assert len(calls) <= 1
+    # stop is a hard boundary: the held chain answers NOW (never after the
+    # 5s hold) and the follow-up is its own turn
+    assert 1 <= len(calls) <= 2
     srv.stop()
 
 
@@ -119,4 +120,36 @@ def test_bare_ack_answers_immediately(tmp_path):
     run(go())
     texts = [t for k, t in app.tg.sent if k == "text"]
     assert texts == ["glad it helped"]
+    srv.stop()
+
+
+def test_app_front_door_stitches_chain(tmp_path):
+    """POST /v1/message lands on handle(): the shared front door, so the
+    app path gets the same merge and chain hold as Telegram (dogfood: the
+    gate-code chain through the app made 3 turns and no fact)."""
+    script = {"front": [
+        {"tool_calls": [("remember", {"kind": "fact",
+                                      "text": "the gate code is 4417"})]},
+        {"content": "saved, 4417"}]}
+    app, srv = make_app(tmp_path, script)
+    app.cfg.burst_debounce = 0.15
+    app.cfg.chain_hold = 0.4
+    app.cfg.chain_max_hold = 30
+
+    async def go():
+        await app.handle({"text": "the gate code is", "message_id": 1})
+        await asyncio.sleep(0.25)            # typing gap, past debounce
+        await app.handle({"text": "4417, save it.", "message_id": 2})
+        await asyncio.sleep(1.2)
+    run(go())
+    turns = [r for r in srv.requests
+             if not any(m.get("role") == "tool"
+                        for m in r.get("messages", []))
+             and any("gate code" in str(m.get("content", ""))
+                     for m in r.get("messages", [])
+                     if m.get("role") == "user")]
+    # ONE stitched turn, not one per fragment
+    assert len(turns) == 1
+    assert "the gate code is" in str(turns[0]["messages"]) \
+        and "4417" in str(turns[0]["messages"])
     srv.stop()

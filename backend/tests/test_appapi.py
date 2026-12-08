@@ -1039,7 +1039,7 @@ def test_turn_events_carry_ms_timestamps_and_turn_ms():
         store=SimpleNamespace(open_tasks_of=lambda o: []))
 
     async def go():
-        await Solus.handle(fake, {"text": "hi"})
+        await Solus._turn(fake, {"text": "hi"})
     run(go())
     (t0, a), (t1, b) = sent
     assert (t0, t1) == ("turn_start", "turn_end")
@@ -1072,7 +1072,7 @@ def test_events_of_one_owner_message_carry_its_msg_id(tmp_path):
             fake._emit_app("reasoning", text="thinking")
             fake._emit_app("reply", text="done")
         fake._handle_inner = inner
-        await A.Solus.handle(fake, {"text": "list files", "message_id": mid})
+        await A.Solus._turn(fake, {"text": "list files", "message_id": mid})
         rows = [(r[0], json.loads(r[1])) for r in api.store.db.execute(
             "SELECT type, payload FROM app_outbox ORDER BY seq")]
         by = {t: p for t, p in rows}

@@ -1113,7 +1113,7 @@ def test_kill_mid_planning_is_listed_at_boot(tmp_path):
 
     async def slow(item):
         await asyncio.sleep(30)          # planning, never finishes
-    app.handle = slow
+    app._turn = slow
 
     async def go():
         await app._route({"text": "tell me a joke", "message_id": 90})
@@ -3215,13 +3215,16 @@ def test_burst_wait_window():
 
 
 def test_default_burst_window_matches_typing_cadence(tmp_path):
-    app, srv = make_app(tmp_path, [])
+    from solus.config import Config, Provider
+    cfg = Config(telegram_token_env="X", allowed_users=[1],
+                 providers=[Provider(name="p1", base_url="http://x",
+                                     api_key_env="K1", model="m")],
+                 data_dir=str(tmp_path))
     # human fragments land seconds apart, not milliseconds (his chains run
     # 2-10s per fragment)
-    assert 1.5 <= app.cfg.burst_debounce <= 3.0
-    assert app.cfg.chain_hold >= 5.0
-    assert app.cfg.chain_max_hold >= 60.0
-    srv.stop()
+    assert 1.5 <= cfg.burst_debounce <= 3.0
+    assert cfg.chain_hold >= 5.0
+    assert cfg.chain_max_hold >= 60.0
 
 
 def test_yes_flushes_burst_immediately(tmp_path):

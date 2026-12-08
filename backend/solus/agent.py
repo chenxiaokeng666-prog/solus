@@ -1930,29 +1930,9 @@ class Solus:
                 self._album_tasks[gid] = asyncio.create_task(
                     self._flush_album(gid))
             return
-        # rapid consecutive texts merge into one turn (burst sender)
-        if item.get("text") and not item.get("callback_id") \
-                and not item["text"].startswith("/"):
-            t = item["text"]
-            if _STOP_PLAIN.match(t) or _AFFIRMATIVE.match(t) or _NO.match(t):
-                # stop and yes/no answer what is live NOW: they never sit
-                # in the debounce window behind other texts
-                if self._burst_task is not None \
-                        and not self._burst_task.done():
-                    self._burst_task.cancel()
-                await self._flush_burst(0)
-                asyncio.create_task(self._safe_handle(item))
-                return
-            item.setdefault("_burst_ts", time.time())
-            if self._burst and not self._burst[0].get("_burst_ts"):
-                self._burst[0]["_burst_ts"] = item["_burst_ts"]
-            self._burst.append(item)
-            if self._burst_task is not None and not self._burst_task.done():
-                self._burst_task.cancel()
-            self._burst_task = asyncio.create_task(
-                self._flush_burst(_burst_wait(self._burst, self.cfg)))
-            return
-        asyncio.create_task(self._safe_handle(item))
+        # burst merge and chain stitching live in handle(), the shared
+        # front door every interface uses
+        asyncio.create_task(self.handle(item))
 
     async def _flush_album(self, gid: str) -> None:
         await asyncio.sleep(getattr(self.cfg, "album_debounce", 1.5))
@@ -1995,6 +1975,7 @@ class Solus:
             return
         for grp in _burst_groups(items):
             if len(grp) == 1:
+                grp[0]["_merged"] = True
                 asyncio.create_task(self._safe_handle(grp[0]))
             else:
                 # the merged turn reacts to and quotes the FIRST message
@@ -3519,12 +3500,12 @@ class Solus:
             _t = item.get("text") or ""
             if item.get("callback_id") or _t.startswith("/") \
                     or _STOP_PLAIN.match(_t) or _STATUS_PLAIN.match(_t):
-                await self.handle(item)       # commands never wait in line
+                await self._turn(item)        # commands never wait in line
             else:
                 # messages are handled strictly in arrival order, so a slow
                 # steer check cannot reorder who owns which task
                 async with self._handle_lock:
-                    await self.handle(item)
+                    await self._turn(item)
             for i in ids:
                 self._pending("del", i)
         except asyncio.CancelledError:
@@ -3547,6 +3528,40 @@ class Solus:
                 self._turn_text.pop(i, None)
 
     async def handle(self, item: dict) -> None:
+        """The shared front door: every message from every interface
+        (Telegram poll, the app API, a future WhatsApp adapter) enters
+        here, so burst merge and fragment-chain stitching apply to all of
+        them. Telegram's _route adds its transport work (dedupe, pending
+        writes, albums) and lands here. burst_debounce=0 and
+        chain_hold=0 together switch stitching off (tests, debugging)."""
+        t = item.get("text") or ""
+        _cfg = getattr(self, "cfg", None)
+        _stitch = _cfg is not None and (
+            getattr(_cfg, "burst_debounce", 2.0) > 0
+            or getattr(_cfg, "chain_hold", 8.0) > 0)
+        if not item.get("callback_id") and not item.get("_merged") \
+                and t and not t.startswith("/") and _stitch:
+            if _STOP_PLAIN.match(t) or _AFFIRMATIVE.match(t) or _NO.match(t):
+                # stop and yes/no answer what is live NOW: they never sit
+                # in the debounce window behind other texts
+                if self._burst_task is not None \
+                        and not self._burst_task.done():
+                    self._burst_task.cancel()
+                await self._flush_burst(0)
+            else:
+                item.setdefault("_burst_ts", time.time())
+                if self._burst and not self._burst[0].get("_burst_ts"):
+                    self._burst[0]["_burst_ts"] = item["_burst_ts"]
+                self._burst.append(item)
+                if self._burst_task is not None \
+                        and not self._burst_task.done():
+                    self._burst_task.cancel()
+                self._burst_task = asyncio.create_task(
+                    self._flush_burst(_burst_wait(self._burst, self.cfg)))
+                return
+        await self._safe_handle(item)
+
+    async def _turn(self, item: dict) -> None:
         owner_turn = not item.get("callback_id") and not item.get("edited")
         t0 = time.time()
         hist_tok = _TURN_HIST.set(self._hist_of(item.get("message_id"))) \
@@ -8047,11 +8062,20 @@ def _cmd_of(args: str) -> str:
     return args or ""
 
 
+_WRITE_HINT = re.compile(r">>?|;|&&|\||\bsed\s+-i|\btee\b")
+
+
 def _is_mutation(fname: str, args: str) -> bool:
     if fname in _MUTATE_TOOLS:
         return True
-    # shell is a mutation only when it is not a plain read
-    return fname == "shell" and not _READ_SHELL.match(_cmd_of(args))
+    if fname != "shell":
+        return False
+    cmd = _cmd_of(args)
+    # redirection, a command chain or a write flag is a write even when the
+    # line starts with a read verb ("cat a > b", "ls; touch f")
+    if _WRITE_HINT.search(cmd):
+        return True
+    return not _READ_SHELL.match(cmd)
 _VERIFY_CMD = re.compile(
     r"(?i)\b(pytest|py\.test|unittest|npm (test|run build)|yarn test|"
     r"cargo (test|build)|go test|make( |$)|mypy|ruff|lint|tsc|"
