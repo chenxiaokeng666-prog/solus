@@ -669,6 +669,7 @@ def _origin_msg(ctx, app):
 
 def _remember(args, ctx, app):
     text = args["text"].strip()
+    owner_dictated = False
     if looks_secret(text):
         # his agent, his facts: when the owner tells this chat to save a
         # personal code it is stored (egress scans still keep it home). A
@@ -679,13 +680,14 @@ def _remember(args, ctx, app):
             r"do not forget)\b", turn or "")
         if getattr(ctx, "is_worker", False) or not explicit:
             return "refused: never store secrets in memory"
+        owner_dictated = True
     # Facts from a background task are tentative until the owner states them;
     # only the owner's own words make a confirmed note.
     status = "tentative" if getattr(ctx, "is_worker", False) else "confirmed"
+    trust = ("web" if getattr(ctx, "is_worker", False)
+             else "owner" if owner_dictated else "agent")
     ctx.store.remember(args["kind"], text[:500], status=status,
-                       source="tool",
-                       trust="web" if getattr(ctx, "is_worker", False)
-                       else "agent",
+                       source="tool", trust=trust,
                        source_message_id=_origin_msg(ctx, app))
     return "saved"
 

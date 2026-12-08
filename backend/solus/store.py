@@ -942,15 +942,22 @@ class Store:
         norm = re.sub(r"[^a-z0-9 ]+", " ", text.lower()).split()
         if norm:
             nt = " ".join(norm)
+            supersede_old = 0
             for r in self.db.execute(
-                    "SELECT text FROM memory WHERE kind=? AND superseded_by"
-                    " IS NULL AND ts > ? LIMIT 300",
+                    "SELECT id, text FROM memory WHERE kind=? AND"
+                    " superseded_by IS NULL AND ts > ? LIMIT 300",
                     (kind, time.time() - 48 * 3600)):
                 rt = re.sub(r"[^a-z0-9 ]+", " ",
                             r["text"].lower()).strip()
                 if rt and (nt in rt or rt in nt) and (
                         min(len(nt), len(rt)) / max(len(nt), len(rt)) > 0.6
                         or min(len(nt), len(rt)) >= 15):
+                    if len(nt) > len(rt) and rt in nt:
+                        # the longer wording carries more (a cancellation,
+                        # an elaboration): it wins, the short row is
+                        # superseded, never silently lost
+                        supersede_old = r["id"]
+                        break
                     return None
         cur = self.db.execute(
             "INSERT INTO memory(kind, status, text, ts, source, trust,"
@@ -962,6 +969,8 @@ class Store:
             "INSERT INTO memory_fts(rowid, text) VALUES (?,?)", (cur.lastrowid, text)
         )
         self.db.commit()
+        if norm and supersede_old:
+            self.supersede(supersede_old, cur.lastrowid)
         return cur.lastrowid
 
     def supersede(self, old_id: int, new_id: int = 0) -> bool:

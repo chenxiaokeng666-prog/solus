@@ -106,3 +106,17 @@ def test_stop_bypasses_chain_hold(tmp_path):
     # the held chain flushed (with the follow-up) instead of holding 5s
     assert len(calls) <= 1
     srv.stop()
+
+
+def test_bare_ack_answers_immediately(tmp_path):
+    app, srv = make_app(tmp_path, {"front": [{"content": "glad it helped"}]})
+    app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 30          # a hold here would hang the test
+
+    async def go():
+        await app._route({"text": "ok thanks", "message_id": 1})
+        await asyncio.sleep(0.4)
+    run(go())
+    texts = [t for k, t in app.tg.sent if k == "text"]
+    assert texts == ["glad it helped"]
+    srv.stop()

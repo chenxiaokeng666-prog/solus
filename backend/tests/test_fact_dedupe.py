@@ -11,13 +11,17 @@ def test_reworded_duplicate_stores_once(tmp_path):
     assert st.remember("fact", "his plate is MH12QZ4417", source="tool")
     assert st.remember("fact", "His plate is mh12qz4417", source="chat") is None
     assert st.remember("fact", "the gate code is 4417", source="tool")
-    assert st.remember("fact", "the gate code is 4417 for the main door",
-                       source="chat") is None
+    # a longer elaboration supersedes the short row, it is never dropped
+    elab = st.remember("fact", "the gate code is 4417 for the main door",
+                       source="chat")
+    assert elab is not None
     # a genuinely different fact still lands
     assert st.remember("fact", "he prefers aisle seats on flights",
                        source="chat")
-    rows = st.db.execute("SELECT text FROM memory").fetchall()
-    assert len(rows) == 3
+    live = st.db.execute(
+        "SELECT text FROM memory WHERE superseded_by IS NULL").fetchall()
+    total = st.db.execute("SELECT text FROM memory").fetchall()
+    assert len(live) == 3 and len(total) == 4
 
 
 def test_tool_and_chat_paths_make_one_row(tmp_path):
@@ -91,3 +95,27 @@ def test_auto_remember_scopes_secret_sentence(tmp_path):
     assert "MG Road" in rows[0]["text"] and "hunter22" not in rows[0]["text"]
     assert rows[0]["source_message_id"] == 55
     srv.stop()
+
+
+def test_cancellation_supersedes_shorter_fact(tmp_path):
+    st = Store(str(tmp_path))
+    st.remember("fact", "meeting with Sam at 5pm", source="chat")
+    new_id = st.remember("fact", "meeting with Sam at 5pm was cancelled",
+                         source="chat")
+    assert new_id is not None
+    rows = st.db.execute(
+        "SELECT text, superseded_by FROM memory ORDER BY id").fetchall()
+    assert len(rows) == 2
+    assert rows[0]["superseded_by"] == new_id
+    assert rows[1]["superseded_by"] is None
+    # the live fact is the cancellation
+    assert "cancelled" in st.recall("Sam")[0]
+
+
+def test_elaboration_supersedes_but_restatement_collapses(tmp_path):
+    st = Store(str(tmp_path))
+    st.remember("fact", "Sam lives in Pune", source="chat")
+    assert st.remember("fact", "Sam lives in Pune near the college",
+                       source="chat") is not None
+    assert st.remember("fact", "sam lives in pune near the college",
+                       source="tool") is None

@@ -1975,7 +1975,8 @@ class Solus:
         # waits out the typing gap instead of answering half a request
         if _chain_open(self._burst) and not (
                 _STOP_PLAIN.match(self._burst[-1].get("text") or "")
-                or _STATUS_PLAIN.match(self._burst[-1].get("text") or "")):
+                or _STATUS_PLAIN.match(self._burst[-1].get("text") or "")
+                or _ACK_PLAIN.match(self._burst[-1].get("text") or "")):
             first_ts = self._burst[0].get("_burst_ts") or 0
             held = time.time() - first_ts if first_ts else 0
             tail = (len(self._burst), self._burst[-1].get("message_id"))
@@ -5865,6 +5866,10 @@ class Solus:
             ok_repeats: dict[str, int] = {}
             last_result: dict[str, str] = {}
             tool_counts: dict[str, int] = {}
+            mutate_step = 0          # last step that produced/changed work
+            verify_step = 0          # last step that verified it
+            step_n = 0
+            verify_nudged = False
             phone_failed = 0
             progress_id: int | None = None   # Q: one edited progress msg
             force_reason = None          # set -> tool-free final report
@@ -6017,6 +6022,21 @@ class Solus:
                                      "came from."})
                         continue
                     if not msg["tool_calls"]:
+                        # claims only after verification: a worker that made
+                        # or changed something must run the check or re-open
+                        # the artifact before its report counts
+                        if mutate_step > verify_step and not verify_nudged:
+                            verify_nudged = True
+                            self.trace("worker_verify_nudge", id=task_id)
+                            msgs.append({"role": "assistant",
+                                         "content": msg["content"] or ""})
+                            msgs.append({"role": "user", "content":
+                                         "Not yet. Verify it first: run the "
+                                         "test or check command for what you "
+                                         "made, or re-open the file and "
+                                         "confirm it is what you claim. Then "
+                                         "report what the check showed."})
+                            continue
                         status, text = "done", msg["content"]
                         break
                     msgs.append({"role": "assistant", "content": msg["content"],
@@ -6033,6 +6053,12 @@ class Solus:
                         ok_repeats[ckey] = ok_repeats.get(ckey, 0) + \
                             (1 if retried_ok else 0)
                         tool_counts[fname] = tool_counts.get(fname, 0) + 1
+                        step_n += 1
+                        _cargs = call["function"].get("arguments", "")
+                        if _is_mutation(fname, _cargs):
+                            mutate_step = step_n
+                        if _verify_kind(fname, _cargs, ctx.files):
+                            verify_step = step_n
                         if ok_repeats[ckey] >= REPEAT_HARD_BREAK - 1:
                             # same call succeeded twice already and comes
                             # back a third time: the model is stuck, cut
@@ -7974,6 +8000,12 @@ def _burst_wait(items: list, cfg) -> float:
     return getattr(cfg, "burst_debounce", 2.0)
 
 
+# a bare ack is a complete message, never a chain fragment
+_ACK_PLAIN = re.compile(
+    r"(?i)^\s*(?:(?:ok|okay|kk|k|thanks|thank you|ty|got it|noted|nice|"
+    r"cool|great|sure|yes|yep|yeah|no|nope)[.!,]*\s*)+$")
+
+
 _CHAIN_TAIL = re.compile(
     r"(?:\band|\bor|\bbut|\bso|\bbecause|\bwith|\bfor|\bto|\bin|"
     r"\bon|\bat|\bfrom|\bif|\bwhen|[:;,\(+-])$", re.I)
@@ -7995,6 +8027,51 @@ def _chain_open(items: list) -> bool:
     if len(words) < 6 and not re.search(r"[.!?]$", last):
         return True
     return bool(_CHAIN_TAIL.search(last))
+
+
+_MUTATE_TOOLS = {"write_file", "edit_file", "apply_patch", "pdf"}
+_READ_SHELL = re.compile(
+    r"(?i)^\s*(cat|ls|head|tail|grep|find|wc|echo|pwd|file|stat|which|"
+    r"jq|sed -n|awk|sort|uniq|diff|env|date)\b")
+
+
+def _cmd_of(args: str) -> str:
+    """The shell command inside a tool-call argument blob."""
+    try:
+        import json as _j
+        d = _j.loads(args or "{}")
+        if isinstance(d, dict):
+            return str(d.get("command") or "")
+    except Exception:
+        pass
+    return args or ""
+
+
+def _is_mutation(fname: str, args: str) -> bool:
+    if fname in _MUTATE_TOOLS:
+        return True
+    # shell is a mutation only when it is not a plain read
+    return fname == "shell" and not _READ_SHELL.match(_cmd_of(args))
+_VERIFY_CMD = re.compile(
+    r"(?i)\b(pytest|py\.test|unittest|npm (test|run build)|yarn test|"
+    r"cargo (test|build)|go test|make( |$)|mypy|ruff|lint|tsc|"
+    r"python3?\S* -m (pytest|unittest)|\btest(s)?\b|\bbuild\b|"
+    r"\bcheck(s)?\b)")
+
+
+def _verify_kind(fname: str, args: str, files: list) -> str:
+    """A verification action: running a test/build/check command, or
+    re-opening an artifact the worker produced. Reading a brand-new file
+    does not count, only one it made."""
+    if fname == "shell" and _VERIFY_CMD.search(_cmd_of(args)):
+        return "cmd"
+    if fname in ("read_file", "read_document"):
+        low = (args or "").replace("\\", "/").lower()
+        for f in files:
+            base = str(f).replace("\\", "/").lower().rsplit("/", 1)[-1]
+            if base and base in low:
+                return "readback"
+    return ""
 
 
 def _burst_groups(items: list) -> list:
