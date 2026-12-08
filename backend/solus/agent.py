@@ -540,11 +540,12 @@ class Solus:
                 await self.appapi.start()
             except Exception as e:
                 self.trace("appapi_early_start_failed", err=type(e).__name__)
+        self._jobs_spec()
         await self._boot_recovery()
         self._validate_skills()
         loops = [self._alive_loop(), self._poll_loop(),
                  self._delivery_loop(), self._schedule_loop(),
-                 self._watch_loop(), self._prune_loop()]
+                 self._watch_loop(), self._jobs_loop()]
         if self.cfg.heartbeat_minutes > 0:
             loops.append(self._heartbeat_loop())
         if self.appapi is not None:
@@ -1695,18 +1696,60 @@ class Solus:
         except Exception as e:  # boot must not die on a bad skill dir
             self.trace("skills_boot_failed", err=str(e)[:100])
 
-    def _nightly_due(self, hour: int, today: str) -> bool:
-        h = self.cfg.nightly_hour
-        if h < 0 or self.store.kv_get("last_prune", "") == today:
-            return False
-        return hour == h or (self.cfg.nightly_catch_up and hour > h)
+    def _jobs_spec(self) -> None:
+        """The recurring maintenance jobs, (re)registered at boot. The
+        nightly prune keeps its knobs: the hour from memory.nightly_hour,
+        and a missed night reruns later that day only when
+        memory.nightly_catch_up is on (the grace window)."""
+        if self.cfg.nightly_hour >= 0:
+            grace = 20 * 3600 if self.cfg.nightly_catch_up else 0
+            self.store.job_upsert(
+                "nightly_prune", cron=f"0 {self.cfg.nightly_hour} * * *",
+                grace_s=grace)
+        else:
+            self.store.job_delete("nightly_prune")   # off means off
 
-    async def _prune_loop(self) -> None:
-        """Z: nightly retention prune (hour set by memory.nightly_hour,
-        default 3am local), once a day; a missed night runs later in the
-        day when memory.nightly_catch_up is on."""
+    def _job_due(self, job: dict, now: float) -> bool:
+        """Interval jobs: due when now - last_run >= interval. Cron jobs:
+        due when the slot after last_run has passed and is still inside
+        its grace window; a slot missed past grace is skipped. Either way
+        a fire runs ONCE no matter how many intervals passed (coalescing),
+        and a fire after downtime is the catch-up."""
+        last = job["last_run"]
+        if job["cron"]:
+            from . import cron as cronmod
+            try:
+                slot = cronmod.cron_next(
+                    job["cron"], after=last if last is not None else now)
+            except ValueError:
+                return False
+            if last is None or slot > now:
+                return False
+            grace = max(float(job["grace_s"] or 0),
+                        2 * max(5, getattr(self.cfg, "jobs_poll_s", 60)))
+            return now - slot <= grace
+        if last is None:
+            return True                     # never ran: fire once now
+        return now - last >= float(job["interval_s"] or 0)
+
+    async def _job_run(self, job: dict, fn, flag: str) -> None:
+        try:
+            await fn(job)
+        except Exception as e:
+            self.trace("job_error", job=job["name"], err=str(e)[:120])
+        finally:
+            self.store.kv_set(flag, "")
+
+    async def _jobs_loop(self) -> None:
+        """One poll loop for every recurring maintenance job (the nightly
+        pattern generalized to a scheduler table): catch-up after
+        downtime, coalesced to one run, overlap-guarded by an in-flight
+        flag in kv. No APScheduler, no cron units, no second loop."""
+        handlers = {"nightly_prune": self._nightly_run}
+        for job in self.store.jobs_all():   # a crash leaves no live runner
+            self.store.kv_set(f"job_inflight:{job['name']}", "")
         while True:
-            await asyncio.sleep(max(5, self.cfg.nightly_poll_s))
+            await asyncio.sleep(max(5, getattr(self.cfg, "jobs_poll_s", 60)))
             try:        # a start that raced the loop's exit is picked up here
                 if self.store.db.execute(
                         "SELECT 1 FROM imports WHERE status='running'"
@@ -1714,47 +1757,64 @@ class Solus:
                     self.import_kick()
             except Exception:
                 pass
-            today = time.strftime("%Y-%m-%d")
-            if not self._nightly_due(time.localtime().tm_hour, today):
-                continue
+            now = time.time()
+            for job in self.store.jobs_all():
+                fn = handlers.get(job["name"])
+                if fn is None:
+                    continue
+                flag = f"job_inflight:{job['name']}"
+                if self.store.kv_get(flag):
+                    continue                # previous run still in flight
+                if not self._job_due(job, now):
+                    continue
+                self.store.kv_set(flag, str(now))
+                self.store.job_mark(job["name"], now)
+                self.trace("job_fire", job=job["name"])
+                asyncio.create_task(self._job_run(job, fn, flag))
+
+    async def _nightly_run(self, job: dict) -> None:
+        """Z: nightly retention prune body, now one job on the scheduler
+        table. Also the weekly secret audit, the paraphrase probe and the
+        dream pass - each with its own guard, as before."""
+        today = time.strftime("%Y-%m-%d")
+        try:
+            res = self.store.prune(out_dir=os.path.join(
+                self.cfg.data_dir, "out"))
+            self.store.kv_set("last_prune", today)
+            self.trace("nightly_prune", **res)
             try:
-                res = self.store.prune(out_dir=os.path.join(
-                    self.cfg.data_dir, "out"))
-                self.store.kv_set("last_prune", today)
-                self.trace("nightly_prune", **res)
-                try:
-                    # weekly: report (never print) secrets that reached storage
-                    if time.time() - float(self.store.kv_get(
-                            "last_secret_audit", "0") or 0) > 6.5 * 86400:
-                        from . import audit
-                        rep = audit.secret_audit(self.store)
-                        self.store.kv_set("last_secret_audit",
-                                          str(time.time()))
-                        self.trace("secret_audit", clean=rep["clean"],
-                                   found=json.dumps(rep["found"]))
-                except Exception as e:
-                    self.trace("secret_audit_error", err=str(e)[:100])
-                try:
-                    if self.cfg.probe_enabled and time.time() - float(
-                            self.store.kv_get("last_probe", "0") or 0
-                            ) > 6.5 * 86400:
-                        self.store.kv_set("last_probe", str(time.time()))
-                        pr = await self.probe_pass()
-                        self.trace("paraphrase_probe", **{
-                            k: v for k, v in (pr or {}).items()
-                            if isinstance(v, (int, float, str, bool))})
-                except Exception as e:
-                    self.trace("probe_error", err=str(e)[:100])
-                try:
-                    if self.cfg.nightly_dream:
-                        self.trace("dream_pass", **{
-                            k: v for k, v in (await self.dream_pass()
-                                              or {}).items()
-                            if isinstance(v, (int, float, str))})
-                except Exception as e:
-                    self.trace("dream_error", err=str(e)[:100])
+                # weekly: report (never print) secrets that reached storage
+                if time.time() - float(self.store.kv_get(
+                        "last_secret_audit", "0") or 0) > 6.5 * 86400:
+                    from . import audit
+                    rep = audit.secret_audit(self.store)
+                    self.store.kv_set("last_secret_audit",
+                                      str(time.time()))
+                    self.trace("secret_audit", clean=rep["clean"],
+                               found=json.dumps(rep["found"]))
             except Exception as e:
-                self.trace("nightly_prune_error", error=str(e)[:120])
+                self.trace("secret_audit_error", err=str(e)[:100])
+            try:
+                if self.cfg.probe_enabled and time.time() - float(
+                        self.store.kv_get("last_probe", "0") or 0
+                        ) > 6.5 * 86400:
+                    self.store.kv_set("last_probe", str(time.time()))
+                    pr = await self.probe_pass()
+                    self.trace("paraphrase_probe", **{
+                        k: v for k, v in (pr or {}).items()
+                        if isinstance(v, (int, float, str, bool))})
+            except Exception as e:
+                self.trace("probe_error", err=str(e)[:100])
+            try:
+                if self.cfg.nightly_dream:
+                    self.trace("dream_pass", **{
+                        k: v for k, v in (await self.dream_pass()
+                                          or {}).items()
+                        if isinstance(v, (int, float, str))})
+            except Exception as e:
+                self.trace("dream_error", err=str(e)[:100])
+        except Exception as e:
+            self.trace("nightly_prune_error", error=str(e)[:120])
 
     def import_kick(self) -> None:
         """Start the history-import loop if it is not already running."""

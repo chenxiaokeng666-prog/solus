@@ -185,6 +185,15 @@ CREATE TABLE IF NOT EXISTS rules (
   granted REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_jobs (
+  name TEXT PRIMARY KEY,
+  interval_s REAL,              -- recurring interval; NULL when cron set
+  cron TEXT,                    -- 5-field cron expression
+  grace_s REAL NOT NULL DEFAULT 3600,
+  last_run REAL,
+  payload TEXT                  -- json, job-defined scratch
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   every_seconds INTEGER,          -- recurring interval, NULL for one-shot
@@ -734,6 +743,31 @@ class Store:
                 "archived_current": archived_current}
 
     # ---- task ledger ----
+
+    def job_upsert(self, name: str, interval_s: float | None = None,
+                   cron: str | None = None, grace_s: float = 3600,
+                   payload: str | None = None) -> None:
+        """Register or refresh a named recurring job; last_run survives."""
+        self.db.execute(
+            "INSERT INTO agent_jobs(name, interval_s, cron, grace_s,"
+            " payload) VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET"
+            " interval_s=excluded.interval_s, cron=excluded.cron,"
+            " grace_s=excluded.grace_s, payload=excluded.payload",
+            (name, interval_s, cron, grace_s, payload))
+        self.db.commit()
+
+    def jobs_all(self) -> list:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM agent_jobs")]
+
+    def job_delete(self, name: str) -> None:
+        self.db.execute("DELETE FROM agent_jobs WHERE name=?", (name,))
+        self.db.commit()
+
+    def job_mark(self, name: str, ts: float) -> None:
+        self.db.execute("UPDATE agent_jobs SET last_run=? WHERE name=?",
+                        (ts, name))
+        self.db.commit()
 
     def task_create(self, title: str, brief: str, origin_msg=None) -> int:
         cur = self.db.execute(

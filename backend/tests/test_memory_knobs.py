@@ -44,17 +44,33 @@ def test_yaml_section(tmp_path):
     assert load(str(p)).roll_every == 30
 
 
-def test_nightly_due_rules(tmp_path):
+def test_nightly_due_rules_via_jobs_table(tmp_path):
+    """The nightly prune's due rules, now expressed on the scheduler
+    table: cron slot at the configured hour, catch-up window from
+    nightly_catch_up, nothing when the hour is off."""
+    import time
     from test_core import make_app
     app, srv = make_app(tmp_path, [])
+    now = time.time()
+
     app.cfg.nightly_hour = 3
-    assert app._nightly_due(3, "d1") and not app._nightly_due(2, "d1")
-    assert app._nightly_due(14, "d1")                 # missed night catches up
-    app.cfg.nightly_catch_up = False
-    assert not app._nightly_due(14, "d1") and app._nightly_due(3, "d1")
     app.cfg.nightly_catch_up = True
-    app.store.kv_set("last_prune", "d1")
-    assert not app._nightly_due(3, "d1") and app._nightly_due(3, "d2")
+    app._jobs_spec()
+    job = [j for j in app.store.jobs_all() if j["name"] == "nightly_prune"][0]
+    assert job["cron"] == "0 3 * * *" and job["grace_s"] == 20 * 3600
+    # never ran: anchored, not due immediately
+    assert not app._job_due(job, now)
+    # slot missed 2h ago, catch-up on: due
+    job["last_run"] = now - 26 * 3600
+    assert app._job_due(job, now)
+    # catch-up off: a slot missed past grace is skipped
+    app.cfg.nightly_catch_up = False
+    app._jobs_spec()
+    job = [j for j in app.store.jobs_all() if j["name"] == "nightly_prune"][0]
+    job["last_run"] = now - 26 * 3600
+    assert not app._job_due(job, now)
+    # hour off: the job is not registered at all
     app.cfg.nightly_hour = -1
-    assert not app._nightly_due(3, "d3")              # off
+    app._jobs_spec()
+    assert not app.store.jobs_all()      # off removes the job entirely
     srv.stop()

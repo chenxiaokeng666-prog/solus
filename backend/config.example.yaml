@@ -145,7 +145,8 @@ memory:
   nightly_hour: 3       # local hour for the nightly prune and dream; -1 = never
   nightly_catch_up: true  # run later the same day if that hour was missed
   nightly_dream: true   # the memory dream pass inside the nightly run
-  nightly_poll_s: 1800  # seconds between clock checks
+  nightly_poll_s: 1800  # legacy, unused; the scheduler loop owns cadence
+
   probe_enabled: true   # weekly paraphrase recall probe (one model call a week)
   probe_facts: 8        # facts tested per probe
   probe_min_rate: 0.6   # below this hit rate the probe flags embeddings as worth revisiting
@@ -162,3 +163,6 @@ import:
   auto_resume: true     # continue a running import after a restart
   date_order: dmy       # placeholder when a file's dates are ambiguous (the owner still chooses)
   timezone: ""          # IANA zone the export's times are in (Asia/Kolkata); empty = server local
+# one poll loop for every recurring maintenance job (the nightly prune
+# lives here): catch-up after downtime, one coalesced run, overlap-guarded
+jobs_poll_s: 60

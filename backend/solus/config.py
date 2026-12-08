@@ -86,7 +86,8 @@ class Config:
     import_auto_resume: bool = True    # continue a running import after a restart
     import_date_order: str = "dmy"     # when a chat's dates are ambiguous: dmy or mdy
     import_timezone: str = ""          # IANA zone the export's times are in; empty = server local
-    nightly_poll_s: int = 1800     # how often the nightly loop looks at the clock
+    nightly_poll_s: int = 1800     # legacy, kept for config compatibility
+    jobs_poll_s: int = 60          # the one scheduler poll loop's cadence
     shell_timeout: int = 120
     reminder_poll: int = 20
     timezone: str = "Asia/Calcutta"
@@ -163,8 +164,8 @@ class Config:
                 "import: batch_messages 1-1000, batch_chars 1000-60000, "
                 "pace_s >= 0, retries >= 1, facts_per_batch 1-30, "
                 "max_facts >= 0, date_order dmy or mdy")
-        if self.nightly_poll_s < 5:
-            problems.append("memory.nightly_poll_s must be >= 5")
+        if self.jobs_poll_s < 5:
+            problems.append("jobs_poll_s must be >= 5")
         for name, lo in (("roll_every", 1), ("summary_cap", 300),
                          ("dream_max_add", 0), ("dream_max_drop", 0),
                          ("dream_max_fact", 20), ("constraints_max", 1),
@@ -305,6 +306,7 @@ def load(path: str) -> Config:
         nightly_catch_up=bool(memsec.get("nightly_catch_up", True)),
         nightly_dream=bool(memsec.get("nightly_dream", True)),
         nightly_poll_s=int(memsec.get("nightly_poll_s", 1800)),
+        jobs_poll_s=int(raw.get("jobs_poll_s", 60)),
         import_batch_messages=int(imp.get("batch_messages", 150)),
         import_batch_chars=int(imp.get("batch_chars", 12000)),
         import_pace_s=float(imp.get("pace_s", 2.0)),
