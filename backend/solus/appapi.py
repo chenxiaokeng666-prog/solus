@@ -1415,6 +1415,7 @@ class AppAPI:
         import binascii
         st = self.store
         cfg_order = getattr(self, "import_date_order", "dmy")
+        cfg_tz = getattr(self, "import_timezone", "")
 
         async def kick():
             if self.on_control is not None:
@@ -1439,9 +1440,13 @@ class AppAPI:
             name = obj.get("name", "")
             if not isinstance(name, str):
                 raise _Bad(400, "name is a string")
+            tz = obj.get("tz", "")
+            if not isinstance(tz, str):
+                raise _Bad(400, "tz is a string like Asia/Kolkata")
+            tz = tz or cfg_tz
             try:
                 out = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: wi.stage(st, data, name, cfg_order))
+                    None, lambda: wi.stage(st, data, name, cfg_order, tz))
             except ValueError as e:
                 raise _Bad(400, str(e))
             st.audit_add("app", "import_stage", f"id={out['id']}")
@@ -2000,6 +2005,7 @@ def register(app) -> AppAPI:
         port=int(getattr(cfg, "app_port", PORT)))
     api.tz = getattr(cfg, "timezone", None)
     api.import_date_order = getattr(cfg, "import_date_order", "dmy")
+    api.import_timezone = getattr(cfg, "import_timezone", "")
     api.provider_envs = {p.api_key_env for p in getattr(cfg, "providers", [])
                          if getattr(p, "api_key_env", "")}
     app.appapi = api

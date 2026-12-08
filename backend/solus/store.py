@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS imports (
   error TEXT,
   date_order TEXT,
   order_certain INTEGER NOT NULL DEFAULT 1,
+  tz TEXT NOT NULL DEFAULT '',
   receipt TEXT,
   first_ts REAL, last_ts REAL,
   created REAL NOT NULL, updated REAL NOT NULL

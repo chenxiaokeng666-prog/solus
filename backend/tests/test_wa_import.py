@@ -148,6 +148,7 @@ def test_failure_pauses_with_error_and_caps(tmp_path):
     asyncio.run(W.drive(st, boom, cfg(import_retries=1)))
     imp = W.get(st, out["id"])
     assert imp["status"] == "paused" and "provider down" in imp["error"] and imp["done"] == 0
+    W.cancel(st, out["id"])                       # an open import dedupes a re-stage
     # fact cap
     out2 = W.stage(st, ANDROID.encode()); W.start(st, out2["id"], "Cormac", approve=True)
     many = [{"kind": "fact", "text": f"distinct fact number {i} here", "who": "owner"} for i in range(5)]
@@ -267,3 +268,54 @@ def test_cjk_and_dotted_headers():
     assert W.parse(iso)["order"] == "ymd"
     m = W.parse(cjk)["messages"]
     assert m and time.localtime(m[0]["ts"])[3] == 21
+
+
+MIXED = "2024/03/15, 14:30 - Asha: iso style line here\n3/16/24, 2:31 PM - Cormac: us style line here\n"
+
+
+def test_ymd_line_does_not_corrupt_dmy_mdy_lines(tmp_path):
+    r = W.parse(MIXED)              # 3/16/24 only fits mdy
+    ts = {m["text"][:8]: m["ts"] for m in r["messages"]}
+    assert time.localtime(ts["iso styl"])[:3] == (2024, 3, 15)
+    assert time.localtime(ts["us style"])[:3] == (2024, 3, 16)   # not 2004
+
+
+def test_conflicting_date_evidence_is_ambiguous(tmp_path):
+    both = "15/01/24, 9:00 AM - A: day first line\n01/15/24, 9:01 AM - B: month first line\n"
+    r = W.parse(both)
+    assert r["order_certain"] is False
+    st = Store(str(tmp_path))
+    out = W.stage(st, both.encode())
+    assert out["dates_ambiguous"] is True
+    with pytest.raises(ValueError, match="date_order"):
+        W.start(st, out["id"], "A", approve=True)
+
+
+def test_mixed_styles_warns(tmp_path):
+    both_styles = MIXED + "[16/03/2024, 14:32:00] Asha: bracket line too\n"
+    st = Store(str(tmp_path))
+    out = W.stage(st, both_styles.encode())
+    assert out["receipt"]["mixed_styles"] is True and "mixes" in out.get("warning", "")
+    assert len(out["senders"]) == 2
+
+
+def test_double_staging_dedupes_against_open_import(tmp_path):
+    st = Store(str(tmp_path))
+    one = W.stage(st, ANDROID.encode())
+    assert one["total"] == 4
+    two = W.stage(st, ANDROID.encode())           # same file while #1 is open
+    assert two["total"] == 0 and two["receipt"]["duplicates"] == 4
+    W.cancel(st, two["id"]); W.cancel(st, one["id"])
+    three = W.stage(st, ANDROID.encode())          # cancelled ones don't block
+    assert three["total"] == 4
+
+
+def test_stage_tz(tmp_path):
+    st = Store(str(tmp_path))
+    with pytest.raises(ValueError, match="timezone"):
+        W.stage(st, ANDROID.encode(), tz="Mars/Olympus")
+    a = W.stage(st, IOS.encode(), tz="Asia/Kolkata")
+    W.cancel(st, a["id"])
+    b = W.stage(st, IOS.encode(), tz="America/New_York")
+    assert abs(a["first_ts"] - b["first_ts"]) > 3600       # tz moves the instants
+    assert a["receipt"]["tz"] == "Asia/Kolkata"

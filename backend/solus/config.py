@@ -85,6 +85,7 @@ class Config:
     import_keep_raw: bool = False      # keep the staged chat lines after the import
     import_auto_resume: bool = True    # continue a running import after a restart
     import_date_order: str = "dmy"     # when a chat's dates are ambiguous: dmy or mdy
+    import_timezone: str = ""          # IANA zone the export's times are in; empty = server local
     nightly_poll_s: int = 1800     # how often the nightly loop looks at the clock
     shell_timeout: int = 120
     reminder_poll: int = 20
@@ -308,6 +309,7 @@ def load(path: str) -> Config:
         import_keep_raw=bool(imp.get("keep_raw", False)),
         import_auto_resume=bool(imp.get("auto_resume", True)),
         import_date_order=str(imp.get("date_order", "dmy")),
+        import_timezone=str(imp.get("timezone", "")),
         probe_enabled=bool(memsec.get("probe_enabled", True)),
         probe_facts=int(memsec.get("probe_facts", 8)),
         probe_min_rate=float(memsec.get("probe_min_rate", 0.6)),

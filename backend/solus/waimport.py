@@ -45,19 +45,23 @@ def _split_date(d: str):
 
 
 def detect_order(dates: list, default: str = "dmy") -> tuple:
-    """(order, certain): dmy, mdy or ymd from the unambiguous dates in the
-    file. certain is False when every date fits both readings; the default
-    is only a placeholder then and the owner must choose."""
-    if any(a > 31 for a, _, _ in dates):
-        return "ymd", True
-    if any(a > 12 for a, _, _ in dates):
+    """(order, certain): dmy or mdy from the unambiguous two-digit-year
+    dates in the file. certain is False when every date fits both readings
+    OR when the evidence conflicts (some lines only fit dmy, others only
+    mdy): the default is a placeholder then and the owner must choose.
+    Four-digit-year lines are not here: they are always ymd per line."""
+    day_first = any(a > 12 for a, b, _ in dates if a <= 31)
+    month_first = any(b > 12 for a, b, _ in dates if a <= 31)
+    if day_first and month_first:
+        return (default if default in ("dmy", "mdy") else "dmy"), False
+    if day_first:
         return "dmy", True
-    if any(b > 12 for _, b, _ in dates):
+    if month_first:
         return "mdy", True
     return (default if default in ("dmy", "mdy") else "dmy"), False
 
 
-def _epoch(d, t, ap, order):
+def _epoch(d, t, ap, order, tz: str = ""):
     a, b, c = d
     if order == "ymd":
         y, m, day = a, b, c
@@ -78,19 +82,42 @@ def _epoch(d, t, ap, order):
         if not pm and hh == 12:
             hh = 0
     try:
+        if tz:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            return datetime(y, m, day, hh, mm, ss,
+                            tzinfo=ZoneInfo(tz)).timestamp()
         return time.mktime((y, m, day, hh, mm, ss, 0, 0, -1))
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError) as e:
+        if tz and isinstance(e, Exception) and "ZoneInfo" in type(e).__name__:
+            raise
         return None
 
 
-def parse(text: str, default_order: str = "dmy") -> dict:
+def _check_tz(tz: str) -> str:
+    if not tz:
+        return ""
+    from zoneinfo import ZoneInfo
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        raise ValueError(f"unknown timezone {tz!r}")
+    return tz
+
+
+def parse(text: str, default_order: str = "dmy", tz: str = "") -> dict:
     """-> {messages:[{ts,sender,text}], order, system:int, skipped:int}.
     Never raises on odd input; unparseable lines are continuations or are
     dropped."""
     raw = []                      # [date, time, ampm, rest, extra_lines]
+    styles = [0, 0]               # [ios bracket lines, android dash lines]
     for line in str(text or "").split("\n"):
         line = _norm(line)
         m = _ANDROID.match(line) or _IOS.match(line)
+        if m and line.lstrip().startswith("["):
+            styles[0] += 1
+        elif m:
+            styles[1] += 1
         d = _split_date(m.group("d")) if m else None
         if m and d and len(d) == 3:
             raw.append([d, m.group("t"), m.group("a0") or m.group("a1"),
@@ -100,7 +127,13 @@ def parse(text: str, default_order: str = "dmy") -> dict:
                 raw[-1][4].append(line)
         if len(raw) > MAX_MESSAGES:
             break
-    order, certain = detect_order([r[0] for r in raw], default_order)
+    # ymd is decided per line (4-digit first component), never forced onto
+    # the whole file; dmy/mdy is file-level inference over the rest
+    two_digit = [r[0] for r in raw if r[0][0] <= 31]
+    if two_digit:
+        order, certain = detect_order(two_digit, default_order)
+    else:
+        order, certain = ("ymd", True) if raw else (default_order, False)
     msgs, system, skipped = [], 0, 0
     for d, t, ap, rest, extra in raw:
         if ": " not in rest:
@@ -112,11 +145,13 @@ def parse(text: str, default_order: str = "dmy") -> dict:
         if not sender or not body or _SKIP_TEXT.match(body.strip()):
             skipped += 1
             continue
-        msgs.append({"ts": _epoch(d, t, ap, order), "sender": sender,
-                     "text": body,
+        line_order = "ymd" if d[0] > 31 else order
+        msgs.append({"ts": _epoch(d, t, ap, line_order, tz),
+                     "sender": sender, "text": body,
                      "raw": f"{d[0]},{d[1]},{d[2]}|{t}|{ap or ''}"})
     return {"messages": msgs, "order": order, "order_certain": certain,
-            "system": system, "skipped": skipped, "lines": len(raw)}
+            "system": system, "skipped": skipped, "lines": len(raw),
+            "mixed_styles": bool(styles[0] and styles[1])}
 
 
 def read_export(data: bytes) -> str:
@@ -152,20 +187,24 @@ def _hash(m) -> str:
     ).hexdigest()[:20]
 
 
-def stage(store, data: bytes, name: str = "", default_order: str = "dmy"
-          ) -> dict:
+def stage(store, data: bytes, name: str = "", default_order: str = "dmy",
+          tz: str = "") -> dict:
     """Parse and stage a chat export. This is the dry run: nothing is
     written to memory. Lines already imported before (same sender, time and
     text) are dropped as duplicates so a re-import adds nothing twice."""
+    tz = _check_tz(tz)
     text = read_export(data)
-    res = parse(text, default_order)
+    res = parse(text, default_order, tz)
     msgs = res["messages"]
     if not msgs:
         raise ValueError("no messages found; is this a WhatsApp export?")
     seen_now, fresh, dups = set(), [], 0
+    open_dups = {r[0] for r in store.db.execute(
+        "SELECT m.h FROM import_msgs m JOIN imports i ON i.id=m.import_id "
+        "WHERE i.status NOT IN ('done','cancelled') AND m.h IS NOT NULL")}
     for m in msgs:
         m["h"] = _hash(m)
-        if m["h"] in seen_now or store.db.execute(
+        if m["h"] in seen_now or m["h"] in open_dups or store.db.execute(
                 "SELECT 1 FROM import_seen WHERE h=?", (m["h"],)).fetchone():
             dups += 1
             continue
@@ -176,7 +215,8 @@ def stage(store, data: bytes, name: str = "", default_order: str = "dmy"
     receipt = {"lines_in_file": res["lines"], "messages_in_file": len(msgs),
                "duplicates": dups, "system_lines": res["system"],
                "media_or_deleted_skipped": res["skipped"],
-               "withheld_secret": 0, "facts_stored": 0}
+               "withheld_secret": 0, "facts_stored": 0,
+               "mixed_styles": res["mixed_styles"], "tz": tz or "server"}
     cur = store.db.execute(
         "INSERT INTO imports(kind, name, status, total, date_order,"
         " order_certain, receipt, first_ts, last_ts, created, updated) "
@@ -184,6 +224,8 @@ def stage(store, data: bytes, name: str = "", default_order: str = "dmy"
         ((name or "")[:120], len(fresh), res["order"],
          1 if res["order_certain"] else 0, json.dumps(receipt),
          min(tss) if tss else None, max(tss) if tss else None, now, now))
+    store.db.execute("UPDATE imports SET tz=? WHERE id=?",
+                     (tz, cur.lastrowid))
     iid = cur.lastrowid
     store.db.executemany(
         "INSERT INTO import_msgs(import_id, idx, ts, sender, text, raw_date,"
@@ -200,6 +242,9 @@ def stage(store, data: bytes, name: str = "", default_order: str = "dmy"
     out["dates_ambiguous"] = not res["order_certain"]
     if not fresh:
         out["warning"] = "every message in this file was imported before"
+    elif res["mixed_styles"]:
+        out["warning"] = ("this file mixes iOS [bracket] and Android dash "
+                          "date styles; dates were parsed per line")
     return out
 
 
@@ -267,6 +312,9 @@ def start(store, iid: int, owner_name: str, approve: bool = False,
 
 
 def _redate(store, iid: int, order: str) -> None:
+    row = store.db.execute("SELECT tz FROM imports WHERE id=?",
+                           (iid,)).fetchone()
+    tz = (row["tz"] or "") if row else ""
     rows = store.db.execute(
         "SELECT idx, raw_date FROM import_msgs WHERE import_id=?",
         (iid,)).fetchall()
@@ -275,7 +323,9 @@ def _redate(store, iid: int, order: str) -> None:
         try:
             dpart, t, ap = (r["raw_date"] or "||").split("|")
             d = [int(x) for x in dpart.split(",")]
-            ups.append((_epoch(d, t, ap or None, order), iid, r["idx"]))
+            ups.append((_epoch(d, t, ap or None,
+                               "ymd" if d[0] > 31 else order, tz),
+                        iid, r["idx"]))
         except (ValueError, IndexError):
             ups.append((None, iid, r["idx"]))
     store.db.executemany(
