@@ -767,6 +767,7 @@ def test_album_merges_into_one_turn(tmp_path):
 def test_burst_texts_merge(tmp_path):
     app, srv = make_app(tmp_path, [{"content": "got both"}])
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
     async def go():
         await app._route({"text": "first half", "message_id": 1})
         await app._route({"text": "second half", "message_id": 2})
@@ -866,6 +867,7 @@ def test_e2e_route_burst_delivers_reply(tmp_path):
     """Through _route (burst merge path), a message must produce a reply."""
     app, srv = make_app(tmp_path, [{"content": "hello!"}])
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
 
     async def go():
         await app._route({"text": "hi", "message_id": 1})
@@ -1587,6 +1589,7 @@ def test_burst_second_message_not_held(tmp_path):
     # for a third message (the "dropped correction" bug)
     app, srv = make_app(tmp_path, [])
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
     handled = []
 
     async def fake_handle(item):
@@ -1609,6 +1612,7 @@ def test_burst_second_message_not_held(tmp_path):
 def test_burst_rapid_texts_still_merge(tmp_path):
     app, srv = make_app(tmp_path, [])
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
     handled = []
 
     async def fake_handle(item):

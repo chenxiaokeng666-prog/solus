@@ -331,6 +331,12 @@ def _tool_args_view(name: str, args: str) -> str:
 
 
 class Solus:
+    def _awaiters(self) -> set:
+        a = getattr(self, "_approval_awaiters", None)
+        if a is None:
+            a = self._approval_awaiters = set()
+        return a
+
     def __init__(self, cfg, store: Store, llm: LLM, tg: Telegram):
         self.cfg = cfg
         from . import netpolicy, secrets as _secrets
@@ -1648,7 +1654,7 @@ class Solus:
         granted, status = False, "denied"
         _awaiter = asyncio.current_task()
         if _awaiter is not None:
-            self._approval_awaiters.add(_awaiter)
+            self._awaiters().add(_awaiter)
         try:
             await asyncio.wait_for(ev.wait(), timeout=600)
             granted = bool(pend["granted"])
@@ -1662,7 +1668,7 @@ class Solus:
             # cancelled or answered: the slot always goes, or a resumed
             # session locks on a gate nobody can answer
             if _awaiter is not None:
-                self._approval_awaiters.discard(_awaiter)
+                self._awaiters().discard(_awaiter)
             self.pending_approvals.pop(key, None)
             self._resolved(f"ap-{key}", status, pend)
         return granted
@@ -1972,11 +1978,17 @@ class Solus:
                 or _STATUS_PLAIN.match(self._burst[-1].get("text") or "")):
             first_ts = self._burst[0].get("_burst_ts") or 0
             held = time.time() - first_ts if first_ts else 0
-            if held < getattr(self.cfg, "chain_max_hold", 90.0):
+            tail = (len(self._burst), self._burst[-1].get("message_id"))
+            # hold once per fragment: a chain still growing gets another
+            # window, a silent one is answered as it stands
+            if tail != getattr(self, "_burst_held_tail", None) and \
+                    held < getattr(self.cfg, "chain_max_hold", 90.0):
+                self._burst_held_tail = tail
                 self.trace("chain_hold", n=len(self._burst))
                 self._burst_task = asyncio.create_task(
                     self._flush_burst(getattr(self.cfg, "chain_hold", 8.0)))
                 return
+        self._burst_held_tail = None
         items, self._burst = self._burst, []
         if not items:
             return
@@ -4129,7 +4141,7 @@ class Solus:
         granted = False
         status = "denied"
         if _awaiter is not None:
-            self._approval_awaiters.add(_awaiter)
+            self._awaiters().add(_awaiter)
         try:
             # inside the try: a cancel while the card is still being sent
             # must free the slot and close whatever reached the owner
@@ -4150,7 +4162,7 @@ class Solus:
             raise
         finally:
             if _awaiter is not None:
-                self._approval_awaiters.discard(_awaiter)
+                self._awaiters().discard(_awaiter)
             self.pending_approvals.pop(task_id, None)
             self._resolved(f"ap-{task_id}", status, pend)
             if pend.get("reason") and label != "Request":
@@ -4358,7 +4370,7 @@ class Solus:
                     if done:
                         inner.result()  # re-raise turn exceptions
                         break
-                    if inner in self._approval_awaiters:
+                    if inner in self._awaiters():
                         # parked on an approval card: the card's own
                         # 10-minute clock governs, never the turn cap
                         deadline = loop.time() + cap

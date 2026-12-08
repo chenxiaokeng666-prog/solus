@@ -795,6 +795,7 @@ def test_redelivered_update_makes_no_second_task(tmp_path):
     app, srv = make_app(tmp_path, script)
     item = {"text": "make a monsoon pdf", "message_id": 1266}
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
 
     async def go():
         d = asyncio.create_task(app._delivery_loop())
@@ -1252,6 +1253,7 @@ def test_rapid_fire_five_messages_origins_dups_drops(tmp_path):
     app, srv = make_app(tmp_path, {"front": front,
                                    "worker": [{"content": "done"}] * 8})
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
     sent = []
 
     async def send(text, reply_to=None, buttons=None):
@@ -3212,9 +3214,13 @@ def test_burst_wait_window():
                        C) == 1.5
 
 
-def test_default_burst_window_is_sub_second(tmp_path):
+def test_default_burst_window_matches_typing_cadence(tmp_path):
     app, srv = make_app(tmp_path, [])
-    assert 0.3 <= app.cfg.burst_debounce <= 0.5
+    # human fragments land seconds apart, not milliseconds (his chains run
+    # 2-10s per fragment)
+    assert 1.5 <= app.cfg.burst_debounce <= 3.0
+    assert app.cfg.chain_hold >= 5.0
+    assert app.cfg.chain_max_hold >= 60.0
     srv.stop()
 
 
@@ -3242,6 +3248,7 @@ def test_merged_burst_reacts_to_first_message(tmp_path):
     ]
     app, srv = make_app(tmp_path, script)
     app.cfg.burst_debounce = 0.05
+    app.cfg.chain_hold = 0.05
 
     async def go():
         await app._route({"text": "compare notion and obsidian",

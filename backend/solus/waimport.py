@@ -88,9 +88,7 @@ def _epoch(d, t, ap, order, tz: str = ""):
             return datetime(y, m, day, hh, mm, ss,
                             tzinfo=ZoneInfo(tz)).timestamp()
         return time.mktime((y, m, day, hh, mm, ss, 0, 0, -1))
-    except (ValueError, OverflowError) as e:
-        if tz and isinstance(e, Exception) and "ZoneInfo" in type(e).__name__:
-            raise
+    except (ValueError, OverflowError):
         return None
 
 
@@ -108,7 +106,8 @@ def _check_tz(tz: str) -> str:
 def parse(text: str, default_order: str = "dmy", tz: str = "") -> dict:
     """-> {messages:[{ts,sender,text}], order, system:int, skipped:int}.
     Never raises on odd input; unparseable lines are continuations or are
-    dropped."""
+    dropped. A bad tz is a caller error and raises ValueError."""
+    tz = _check_tz(tz)            # caller error: fail fast with a clear ValueError
     raw = []                      # [date, time, ampm, rest, extra_lines]
     styles = [0, 0]               # [ios bracket lines, android dash lines]
     for line in str(text or "").split("\n"):
@@ -241,7 +240,8 @@ def stage(store, data: bytes, name: str = "", default_order: str = "dmy",
                       sorted(senders.items(), key=lambda kv: -kv[1])][:50]
     out["dates_ambiguous"] = not res["order_certain"]
     if not fresh:
-        out["warning"] = "every message in this file was imported before"
+        out["warning"] = "every message in this file was staged or" \
+                         " imported before"
     elif res["mixed_styles"]:
         out["warning"] = ("this file mixes iOS [bracket] and Android dash "
                           "date styles; dates were parsed per line")

@@ -84,7 +84,8 @@ def test_full_loop(tmp_path, monkeypatch):
     cfg = Config(telegram_token_env="TG", allowed_users=[42],
                  providers=[Provider(name="p1", base_url=llm_srv.url,
                                      api_key_env="K1", model="m")],
-                 data_dir=str(tmp_path), reminder_poll=1)
+                 data_dir=str(tmp_path), reminder_poll=1,
+                 burst_debounce=0.2, chain_hold=0.1)
     app = Solus(cfg, Store(cfg.data_dir), LLM(cfg),
                Telegram("x", [42]))
 
@@ -173,7 +174,8 @@ def test_app_api_opens_before_boot_recovery(tmp_path):
     cfg = Config(telegram_token_env="TG", allowed_users=[42],
                  providers=[Provider(name="p1", base_url="http://127.0.0.1:9",
                                      api_key_env="K1", model="m")],
-                 data_dir=str(tmp_path), reminder_poll=1)
+                 data_dir=str(tmp_path), reminder_poll=1,
+                 burst_debounce=0.2, chain_hold=0.1)
     st = Store(cfg.data_dir)
     app = Solus(cfg, st, LLM(cfg), Telegram("x", [42]))
     api = AppAPI(st, str(tmp_path), token="tok", port=0,
