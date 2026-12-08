@@ -254,6 +254,11 @@ CREATE TABLE IF NOT EXISTS watches (
   last_fired REAL NOT NULL DEFAULT 0,
   fire_each INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS search_cache (
+    qkey TEXT PRIMARY KEY,
+    ts REAL,
+    body TEXT
+);
 """
 
 
@@ -362,7 +367,7 @@ class Store:
         columns on existing tables, so an old solus.db never breaks an
         upgrade."""
         for block in re.findall(
-                r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\);", SCHEMA,
+            r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\);", SCHEMA,
                 re.S):
             table, body = block
             have = {r["name"] for r in
@@ -2067,6 +2072,22 @@ class Store:
 
     def kv_set(self, k: str, v: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?,?)", (k, v))
+        self.db.commit()
+
+    def search_cache_get(self, qkey: str, ttl: float) -> str:
+        r = self.db.execute("SELECT ts, body FROM search_cache"
+                            " WHERE qkey=?", (qkey,)).fetchone()
+        if not r or time.time() - r["ts"] > ttl:
+            return ""
+        return r["body"]
+
+    def search_cache_set(self, qkey: str, body: str) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO search_cache(qkey, ts, body)"
+            " VALUES (?,?,?)", (qkey, time.time(), body))
+        # bound the table: drop stale rows past 10x the TTL window
+        self.db.execute("DELETE FROM search_cache WHERE ts < ?",
+                        (time.time() - 7 * 24 * 3600,))
         self.db.commit()
 
     # ---- history search (owner's own past messages) ----

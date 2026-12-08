@@ -78,6 +78,20 @@ class Config:
     probe_min_rate: float = 0.6    # below this hit rate the probe flags embeddings as worth revisiting
     import_batch_messages: int = 150   # chat lines per model call in a history import
     import_batch_chars: int = 12000    # and at most this many characters per call
+    # --- web search chain (keyless / self-hosted only, no keys ever) ---
+    web_search_chain: list = None          # provider order; default ["ddgs","searxng"]
+    # (None means the default; the search module resolves it)
+    web_search_ddgs_enabled: bool = True
+    web_search_ddgs_backoff_s: float = 5.0  # base backoff after a ddgs failure (exp)
+    web_search_ddgs_max_wait_s: float = 20.0  # cap on sleeping for a hot backoff
+    web_search_ddgs_retry_variants: int = 2   # query rephrasings tried per search
+    web_search_keenable_url: str = ""         # keyless fallback endpoint; off until set
+    web_search_searxng_url: str = ""          # self-hosted slot; off until a bigger box
+    web_search_cache_ttl_s: int = 1800        # query cache TTL (15-60 min range)
+    fetch_extract_chars: int = 15000          # page-read extract budget (75% head/25% tail)
+    web_search_cooldown_s: int = 300          # provider cooldown after a failure
+    web_search_budget_s: float = 9.0          # per-call network budget
+    web_search_results_max: int = 6
     import_pace_s: float = 2.0         # minimum gap between batches (on top of provider pacing)
     import_retries: int = 3            # tries per batch before the import pauses
     import_facts_per_batch: int = 8
@@ -271,6 +285,7 @@ def load(path: str) -> Config:
     providers = [Provider(**p) for p in raw["providers"]]
     limits = raw.get("limits", {})
     memsec = raw.get("memory", {}) or {}
+    websec = raw.get("web_search") or {}
     imp = raw.get("import", {}) or {}
     paths = raw.get("paths", {})
 
@@ -304,6 +319,18 @@ def load(path: str) -> Config:
         recall_limit=int(memsec.get("recall_limit", 8)),
         nightly_hour=int(memsec.get("nightly_hour", 3)),
         nightly_catch_up=bool(memsec.get("nightly_catch_up", True)),
+        web_search_chain=websec.get("chain"),
+        web_search_ddgs_enabled=bool(websec.get("ddgs_enabled", True)),
+        web_search_ddgs_backoff_s=float(websec.get("ddgs_backoff_s", 5.0)),
+        web_search_ddgs_max_wait_s=float(websec.get("ddgs_max_wait_s", 20.0)),
+        web_search_ddgs_retry_variants=int(websec.get("ddgs_retry_variants", 2)),
+        web_search_keenable_url=str(websec.get("keenable_url", "")),
+        web_search_searxng_url=str(websec.get("searxng_url", "")),
+        web_search_cache_ttl_s=int(websec.get("cache_ttl_s", 1800)),
+        fetch_extract_chars=int((raw.get("tools") or {}).get("fetch_extract_chars", 15000)),
+        web_search_cooldown_s=int(websec.get("cooldown_s", 300)),
+        web_search_budget_s=float(websec.get("budget_s", 9.0)),
+        web_search_results_max=int(websec.get("results_max", 6)),
         nightly_dream=bool(memsec.get("nightly_dream", True)),
         nightly_poll_s=int(memsec.get("nightly_poll_s", 1800)),
         jobs_poll_s=int(raw.get("jobs_poll_s", 60)),

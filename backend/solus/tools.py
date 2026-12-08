@@ -1022,6 +1022,7 @@ _ENGINES = [
 _ENGINE_DOWN: dict[str, float] = {}      # engine -> retry-after epoch
 _ENGINE_COOLDOWN = 300                   # unreachable engines are skipped 5 min
 _SEARCH_CACHE: dict[str, tuple[float, str]] = {}
+_SEARCH_INFLIGHT: dict = {}
 _CACHE_TTL = 3600
 _CACHE_MAX = 64
 _SEARCH_CONNECT = 3.0                    # fast fail: a dead host costs 3s
@@ -1084,9 +1085,54 @@ async def _web_search_core(args, ctx, app):
         ctx.searches = getattr(ctx, "searches", 0) + 1
     query = " ".join(str(args["query"]).split())
     key = query.lower()
+    ttl = ctx.cfg.web_search_cache_ttl_s
     hit = _SEARCH_CACHE.get(key)
-    if hit and time.time() - hit[0] < _CACHE_TTL:
+    if hit and time.time() - hit[0] < ttl:
         return hit[1]
+    if ctx is not None and getattr(ctx, "store", None) is not None:
+        body = ctx.store.search_cache_get(key, ttl)     # sqlite layer
+        if body:
+            _SEARCH_CACHE[key] = (time.time(), body)
+            return body
+    # coalesce concurrent identical queries onto one in-flight search
+    inflight = _SEARCH_INFLIGHT.get(key)
+    if inflight is not None:
+        return await inflight
+    loop = asyncio.get_event_loop()
+    fut = loop.create_future()
+    _SEARCH_INFLIGHT[key] = fut
+    try:
+        out = await _web_search_uncached(args, ctx, app, key)
+    except BaseException as e:
+        if not fut.done():
+            fut.set_exception(e)
+        _SEARCH_INFLIGHT.pop(key, None)
+        raise
+    if not fut.done():
+        fut.set_result(out)
+    _SEARCH_INFLIGHT.pop(key, None)
+    return out
+
+
+async def _web_search_uncached(args, ctx, app, key):
+    query = " ".join(str(args["query"]).split())
+    # configured chain first (ddgs / self-hosted searxng, keyless only);
+    # the keyless HTML engines below stay as the final net so ddgs is
+    # never the only path
+    try:
+        from .search import SearchDown, chain_search
+        lines, provider = await chain_search(query, ctx.cfg)
+        lines, note = rank_results(query, lines)
+        out = ((note + "\n") if note else "") + UNTRUSTED_PRE \
+            + "\n".join(lines)
+        if len(_SEARCH_CACHE) >= _CACHE_MAX:
+            _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
+        _SEARCH_CACHE[key] = (time.time(), out)
+        if ctx is not None and getattr(ctx, "store", None) is not None:
+            ctx.store.search_cache_set(key, out)
+        return out
+    except SearchDown:
+        pass
     q = urllib.parse.quote_plus(query)
     now = time.time()
     live = [e for e in _ENGINES if _ENGINE_DOWN.get(e[0], 0) <= now]
@@ -1124,6 +1170,8 @@ async def _web_search_core(args, ctx, app):
             if len(_SEARCH_CACHE) >= _CACHE_MAX:
                 _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
             _SEARCH_CACHE[key] = (time.time(), out)
+            if ctx is not None and getattr(ctx, "store", None) is not None:
+                ctx.store.search_cache_set(key, out)
             return out
         empty = True
     if empty and not errors:
@@ -1314,8 +1362,26 @@ async def _web_fetch(args, ctx, app):
         if not hasattr(ctx, "fetched_urls"):
             ctx.fetched_urls = []
         ctx.fetched_urls.append(args.get("url", ""))
+    budget = ctx.cfg.fetch_extract_chars if ctx is not None else 15000
+    if len(text) > budget:
+        head_n = int(budget * 0.75)
+        tail_n = budget - head_n
+        try:                                    # full text survives on disk
+            os.makedirs(os.path.join(app.cfg.data_dir, "fetches"),
+                        exist_ok=True)
+            fname = os.path.join(
+                app.cfg.data_dir, "fetches",
+                f"page-{int(time.time()*1000)}.txt")
+            with open(fname, "w") as fh:
+                fh.write(text)
+            kept = (text[:head_n] + "\n[TRUNCATED - full text saved to "
+                    + fname + "]\n" + text[-tail_n:])
+        except OSError:
+            kept = text[:head_n] + "\n[TRUNCATED]\n" + text[-tail_n:]
+    else:
+        kept = text
     return UNTRUSTED_PRE + (f"Page title: {title}\n" if title else "") \
-        + text[:12000]
+        + kept
 
 
 MEDIA_ASK = re.compile(
