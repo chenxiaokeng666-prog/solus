@@ -91,6 +91,17 @@ Topology:
   add-ons. If a tier shrinks, the portable state makes migration an
   afternoon, and the fallback tier config keeps Solus running meanwhile.
 
+Host pick (research, verified 2026-12-08): Oracle A1 Always Free is the
+only free tier that meets the 1 core / 2 GB target continuously (2 OCPU
+and 12 GB actual, 10 TB egress, root). It is the target host. Reclamation
+needs no keep-alive scripts: idle means p95 CPU, network and memory all
+under 20% for 7 days, and a resident Python service with SQLite clears
+the memory bar on its own. Signup friction is operational, not design:
+India cards need Visa or Mastercard credit with international transactions
+and a matching billing address; rejections go through the support appeal.
+The portable-state requirement stands so any later move stays an
+afternoon.
+
 ## 5. Agent execution sandbox
 
 "a solus that has its own sandbox and stuff": Solus the agent gets its own
