@@ -1640,8 +1640,19 @@ class Solus:
             return False        # no app to ask: fail closed
         # a counter, never the clock: two approvals in one second used to
         # share a key and orphan a waiter
-        self._phone_ap_seq = getattr(self, "_phone_ap_seq", 0) + 1
-        key = -self._phone_ap_seq
+        pseq = getattr(self, "_phone_ap_seq", None)
+        if pseq is None:
+            try:
+                pseq = int(self.store.kv_get("phone_ap_seq") or 0)
+            except (TypeError, ValueError):
+                pseq = 0
+        pseq += 1
+        self._phone_ap_seq = pseq
+        try:
+            self.store.kv_set("phone_ap_seq", str(pseq))
+        except Exception:
+            pass
+        key = -pseq
         ev = asyncio.Event()
         card = {"id": f"ap-{key}", "summary": summary[:300], "risk": level,
                 "kind": "phone", "choices": ["once", "deny"],
@@ -1811,6 +1822,40 @@ class Solus:
             self._react_stopped(origin)
         dropped = self._pending("get")
         self._pending("clear")
+        try:
+            # cards whose waiter died with the last process: resolve them
+            # as interrupted so a replaying app closes them instead of
+            # leaving a tappable card that 404s
+            open_cards = {}
+            for r in self.store.db.execute(
+                    "SELECT type, payload FROM app_outbox WHERE type IN"
+                    " ('approval','approval_resolved')"):
+                try:
+                    a = (json.loads(r["payload"]).get("approval") or {})
+                except (ValueError, TypeError):
+                    continue
+                cid = a.get("id")
+                if not cid:
+                    continue
+                if r["type"] == "approval":
+                    open_cards[cid] = True
+                else:
+                    open_cards.pop(cid, None)
+            for cid in open_cards:
+                self._emit_app("approval_resolved",
+                               approval={"id": cid, "status": "interrupted"})
+            if open_cards:
+                self.trace("approvals_closed_at_boot", n=len(open_cards))
+        except Exception:
+            pass          # no outbox table yet: first boot
+        if dropped:
+            # messages killed in flight may arrive again (the app replays
+            # its outbox): they get their own unit at the front door,
+            # never stitched into whatever he is typing now
+            self.store.kv_set("boot_pending_texts", json.dumps({
+                "ts": time.time(),
+                "texts": [re.sub(r"\s+", " ", t.strip().lower())
+                          for t in dropped.values()]}))
         if lost or dropped:
             text = "I restarted and cut off: "
             parts = []
@@ -3527,6 +3572,26 @@ class Solus:
                 self._turn_tasks.pop(i, None)
                 self._turn_text.pop(i, None)
 
+    def _pre_restart_claim(self, text: str) -> bool:
+        """True once for a message that was pending when the last process
+        died (the app replays its outbox on reconnect): it is answered as
+        its own unit, never merged with post-boot arrivals. Ten-minute
+        window, one claim per recovered text."""
+        try:
+            d = json.loads(self.store.kv_get("boot_pending_texts", "null"))
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(d, dict) or time.time() - d.get("ts", 0) > 600:
+            return False
+        norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+        texts = d.get("texts") or []
+        for i, t in enumerate(texts):
+            if t == norm:
+                texts.pop(i)
+                self.store.kv_set("boot_pending_texts", json.dumps(d))
+                return True
+        return False
+
     async def handle(self, item: dict) -> None:
         """The shared front door: every message from every interface
         (Telegram poll, the app API, a future WhatsApp adapter) enters
@@ -3539,6 +3604,17 @@ class Solus:
         _stitch = _cfg is not None and (
             getattr(_cfg, "burst_debounce", 2.0) > 0
             or getattr(_cfg, "chain_hold", 8.0) > 0)
+        if t and not item.get("callback_id") \
+                and self._pre_restart_claim(t):
+            # replayed from before the restart: its own turn, marked so
+            # nobody answers it as if it were just typed
+            if self._burst_task is not None \
+                    and not self._burst_task.done():
+                self._burst_task.cancel()
+            await self._flush_burst(0)
+            item["text"] = t + "\n[from before the restart]"
+            await self._safe_handle(item)
+            return
         if not item.get("callback_id") and not item.get("_merged") \
                 and t and not t.startswith("/") and _stitch:
             if _STOP_PLAIN.match(t) or _AFFIRMATIVE.match(t) or _NO.match(t):
@@ -4103,8 +4179,21 @@ class Solus:
         """A unique approval id for a request that isn't a task's own
         gate (never a task id, message id or shared negative key); big
         and positive so the Telegram callback and /approve match it."""
-        self._req_seq = getattr(self, "_req_seq", 0) + 1
-        return self._REQ_BASE + self._req_seq
+        seq = getattr(self, "_req_seq", None)
+        if seq is None:
+            # persisted: card ids never restart at the base after a boot,
+            # or a replayed old card looks like a new one
+            try:
+                seq = int(self.store.kv_get("req_seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+        seq += 1
+        self._req_seq = seq
+        try:
+            self.store.kv_set("req_seq", str(seq))
+        except Exception:
+            pass
+        return self._REQ_BASE + seq
 
     async def _ask_request(self, summary: str, action_key: str = "") -> bool:
         """Ask the owner to approve one request (a model-created
