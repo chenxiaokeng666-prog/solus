@@ -135,3 +135,66 @@ def test_fetch_extract_budget(tmp_path, monkeypatch):
     saved = list((tmp_path / "fetches").glob("page-*.txt"))
     assert len(saved) == 1
     assert len(saved[0].read_text()) > 15000   # full text survived on disk
+
+
+def test_keenable_provider_parses_and_requires_title(monkeypatch):
+    seen = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"query": "q", "results": [
+                {"title": "A", "url": "http://a", "snippet": "sa"},
+                {"title": "B", "url": "http://b", "description": "d"}]}
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def post(self, url, headers=None, json=None):
+            seen.update(url=url, headers=headers, json=json)
+            return FakeResp()
+
+    monkeypatch.setattr(search.httpx, "AsyncClient", FakeClient)
+    p = search.KeenableProvider()
+    c = cfg()
+    assert p.available(c)                    # default URL present
+    lines = asyncio.run(p.search("q", c))
+    assert seen["headers"]["X-Keenable-Title"] == "Solus"
+    assert seen["json"] == {"query": "q", "max_results": 6}
+    assert lines == ["- A: http://a - sa", "- B: http://b"]
+
+
+def test_keenable_deterministic_errors_hop_without_retry(monkeypatch):
+    class FakeResp:
+        status_code = 400
+
+        def raise_for_status(self):
+            raise AssertionError("must not reach")
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def post(self, url, headers=None, json=None):
+            return FakeResp()
+
+    monkeypatch.setattr(search.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(SearchDown):
+        asyncio.run(search.KeenableProvider().search("q", cfg()))

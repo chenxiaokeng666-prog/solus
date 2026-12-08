@@ -128,8 +128,12 @@ class DdgsProvider:
 
 # ------------------------------------------------------------ keenable
 class KeenableProvider:
-    """Keyless fallback endpoint (survey pass 12 pick). Plain JSON GET,
-    hop on 429/403/5xx. Off until the base URL lands in config."""
+    """Keenable keyless public search (verified spec, docs.keenable.ai):
+    POST /v1/search/public, X-Keenable-Title header REQUIRED (400
+    missing_app_title without it), body {"query", "max_results"}.
+    Response results[] carry title/url/snippet (no content on search).
+    400/402/403 are deterministic: hop, never retry unchanged. 429/5xx
+    raise into the chain's cooldown so the next provider takes over."""
 
     name = "keenable"
 
@@ -137,19 +141,21 @@ class KeenableProvider:
         return bool(cfg.web_search_keenable_url)
 
     async def search(self, query: str, cfg: Config) -> list[str]:
-        url = (cfg.web_search_keenable_url.rstrip("/")
-               + "?q=" + urllib.parse.quote(query))
         async with httpx.AsyncClient(
                 timeout=cfg.web_search_budget_s,
                 headers={"User-Agent": "Solus/1.0"}) as client:
-            r = await client.get(url)
-            r.raise_for_status()
-            data = r.json()
-        rows = data if isinstance(data, list) else data.get("results", [])
+            r = await client.post(
+                cfg.web_search_keenable_url,
+                headers={"X-Keenable-Title": "Solus"},
+                json={"query": query,
+                      "max_results": cfg.web_search_results_max})
+            if r.status_code in (400, 402, 403):
+                raise SearchDown(f"keenable: deterministic {r.status_code}")
+            r.raise_for_status()              # 429/5xx -> cooldown hop
+            rows = r.json().get("results", [])
         lines = _lines([{"title": x.get("title", ""),
-                         "url": x.get("url") or x.get("link", ""),
-                         "snippet": x.get("snippet")
-                         or x.get("content", "")}
+                         "url": x.get("url", ""),
+                         "snippet": x.get("snippet", "")}
                         for x in rows][:cfg.web_search_results_max])
         if not lines:
             raise SearchDown("keenable: empty")

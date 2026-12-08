@@ -50,6 +50,7 @@ class Config:
     providers: list[Provider]
     data_dir: str = "./data"
     telegram_on: bool = False   # opt-in: telegram.enabled must be true
+    telegram_transport: str = "polling"   # polling (sandbox/phone) | webhook (Oracle deploy)
     max_workers: int = 0     # 0 = no fixed cap (queue only when nothing is free)
     pace_start_rpm: int = 20     # calls/min a provider with no rpm set starts at
     pace_floor_rpm: int = 2      # a 429 never pushes the learned pace below this
@@ -85,7 +86,7 @@ class Config:
     web_search_ddgs_backoff_s: float = 5.0  # base backoff after a ddgs failure (exp)
     web_search_ddgs_max_wait_s: float = 20.0  # cap on sleeping for a hot backoff
     web_search_ddgs_retry_variants: int = 2   # query rephrasings tried per search
-    web_search_keenable_url: str = ""         # keyless fallback endpoint; off until set
+    web_search_keenable_url: str = "https://api.keenable.ai/v1/search/public"  # keyless fallback
     web_search_searxng_url: str = ""          # self-hosted slot; off until a bigger box
     web_search_cache_ttl_s: int = 1800        # query cache TTL (15-60 min range)
     fetch_extract_chars: int = 15000          # page-read extract budget (75% head/25% tail)
@@ -110,9 +111,9 @@ class Config:
     album_debounce: float = 1.5  # merge window for photo albums
     loop_guard: bool = False  # debug: warn when DB work runs
     # on the event loop (spec F); never blocks, tests assert on it
-    burst_debounce: float = 2.0  # merge window for rapid texts; a
+    burst_debounce: float = 5.0  # merge window for rapid texts; a
     # 4000+ char paste stretches it a little (see agent._burst_wait)
-    chain_hold: float = 8.0      # extra wait when a burst still reads as
+    chain_hold: float = 14.0     # extra wait when a burst still reads as
     # an unfinished thought (his chains run 2-10s per fragment)
     chain_max_hold: float = 90.0  # most time one chain may be held before
     # it is answered as it stands
@@ -295,6 +296,7 @@ def load(path: str) -> Config:
         telegram_on=(tg.get("enabled", False) is True
                      or os.environ.get("SOLUS_TG_ENABLED", "").lower()
                      in ("1", "true", "yes")),
+        telegram_transport=str(tg.get("transport", "polling")),
         providers=providers,
         data_dir=paths.get("data", "./data"),
         max_workers=int(limits.get("workers", 0)),
@@ -324,7 +326,7 @@ def load(path: str) -> Config:
         web_search_ddgs_backoff_s=float(websec.get("ddgs_backoff_s", 5.0)),
         web_search_ddgs_max_wait_s=float(websec.get("ddgs_max_wait_s", 20.0)),
         web_search_ddgs_retry_variants=int(websec.get("ddgs_retry_variants", 2)),
-        web_search_keenable_url=str(websec.get("keenable_url", "")),
+        web_search_keenable_url=str(websec.get("keenable_url", "https://api.keenable.ai/v1/search/public")),
         web_search_searxng_url=str(websec.get("searxng_url", "")),
         web_search_cache_ttl_s=int(websec.get("cache_ttl_s", 1800)),
         fetch_extract_chars=int((raw.get("tools") or {}).get("fetch_extract_chars", 15000)),
@@ -354,8 +356,8 @@ def load(path: str) -> Config:
         heartbeat_minutes=int(raw.get("heartbeat_minutes", 0)),
         album_debounce=float(raw.get("album_debounce", 1.5)),
         loop_guard=bool(raw.get("loop_guard", False)),
-        burst_debounce=float(raw.get("burst_debounce", 2.0)),
-        chain_hold=float(raw.get("chain_hold", 8.0)),
+        burst_debounce=float(raw.get("burst_debounce", 5.0)),
+        chain_hold=float(raw.get("chain_hold", 14.0)),
         chain_max_hold=float(raw.get("chain_max_hold", 90.0)),
         front_timeout=int(raw.get("front_timeout", 240)),
         quiet_start=int(raw.get("quiet_start", 23)),
