@@ -1,19 +1,21 @@
 # solus
 
-Solus: a personal agent. Backend, Android app, and docs in one repo.
-Runs always-on on a free hosted sandbox; the app is a client. On-device
-mode (Termux on a Samsung Galaxy A34) stays supported. Free model
-providers only (NVIDIA NIM, OpenRouter free tiers), zero cost, everything
-configurable in config.yaml.
+Solus: a personal agent. Pure chat: Telegram and WhatsApp are the only
+interfaces. Runs always-on on a free hosted sandbox (target: Oracle A1,
+1 core / 2 GB design envelope). Free model providers only (NVIDIA NIM,
+OpenRouter free tiers), zero cost, everything configurable in
+config.yaml.
 
 ## Layout
 
 - backend/   the agent (Python): chat, layered memory, workers, tools,
   the app API, WhatsApp history import. Tests in backend/tests/.
-- android/   the app (Kotlin, originally feat/hermes-ui in solus-agent).
-- docs/      DESIGN.md (capability/behavior parity, import, deployment,
-  execution sandbox), APP_INTERFACE.md (the app contract), DEPLOY-A34.md
-  (on-device mode), the owner's directives note, and the rest.
+- android/   the old app tree (Kotlin). NOT part of this product; kept
+  for reference.
+- docs/      DESIGN.md (capability/behavior parity, import, hosted
+  deployment, execution sandbox, environment parity), the owner's
+  directives note, and the rest. APP_INTERFACE.md and legacy/ are the old
+  app contract and on-device docs, kept for reference only.
 
 ## Where it came from
 

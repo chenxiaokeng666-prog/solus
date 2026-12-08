@@ -1,6 +1,6 @@
 # Solus design notes
 
-Constraints that hold for everything below: free models and free tools only (NIM and OpenRouter free tiers), runs on the phone, the Python agent is the brain and the Android app is only the interface (docs/APP_INTERFACE.md), no hardcoded provider rates (configured or learned), every behavior knob lives in config.yaml with a default (docs/DEPLOY-A34.md section 7), and secrets never go through chat.
+Constraints that hold for everything below: free models and free tools only (NIM and OpenRouter free tiers), hosted always-on on a free sandbox, the ONLY interfaces are Telegram and WhatsApp chats - no web UI, no app, nothing device-side. Every capability (chat, worker reports, reminders, imports, approvals, memory review) must be reachable and usable through chat messages alone. No hardcoded provider rates (configured or learned), every behavior knob lives in config.yaml with a default, and secrets never go through chat. The Android tree stays in the repo but is not part of this product; the on-device deploy doc is docs/legacy/.
 
 ## 1. Capability parity
 
@@ -61,14 +61,27 @@ How Solus should act, tested as behaviors by the dogfood tester. Status is the h
 ## 4. Deployment: hosted sandbox
 
 Target: Solus is always on, like the owner's Instinct, on a free hosted
-sandbox. The Android app stays a client; on-device Termux mode stays a
-config option, not a separate codebase.
+sandbox. It is a pure chat agent: Telegram and WhatsApp are the only
+interfaces. No app, no web UI, no local console.
 
 Topology:
-- One persistent backend process on the sandbox: the same agent plus the
-  app API, bound to 0.0.0.0 behind the provider's TLS. The app connects
-  to the provider URL with the app token. Telegram stays a channel on the
-  same backend.
+- One persistent backend process on the sandbox. Telegram is first-class:
+  the free bot API, long polling, already the main channel. WhatsApp goes
+  through Meta's Cloud API (free monthly conversation quota) behind the
+  same chat abstraction as Telegram; it needs a dedicated phone number
+  (it cannot be his personal WhatsApp) and a Meta app setup, documented
+  as an onboarding step, and the adapter sits behind a config flag until
+  the number exists.
+- Identity and auth are chat-native: the verified chat identity IS the
+  account owner. Telegram: the allowed-users id list (exists). WhatsApp:
+  the verified sender number. No tokens, no app lockout; approvals and
+  sensitive actions confirm inline in the chat (yes/no replies), and a
+  non-owner sender gets nothing.
+- Every flow is chat-native: worker reports arrive as messages, reminders
+  fire as messages, the WhatsApp import starts by sending the export file
+  to the chat and approves by replying, memory review is a chat command.
+  The old app HTTP API stays in the tree but is legacy, off by default in
+  the hosted build.
 - Resource envelope: the design target is 1 CPU core and 2 GB RAM, set by
   the owner. The backend plus the worker sandbox must run comfortably
   there: SQLite, no heavy services, bounded local concurrency (the
@@ -82,11 +95,12 @@ Topology:
   is copy, configure, start. No provider-specific services.
 - Boot recovery on a remote sandbox: restarts, redeploys and idle reclaim
   are routine. Everything in flight is in the db (queued turns, tasks,
-  imports, schedules), so a boot resumes or parks it exactly as on the
-  phone. Oracle's idle reclaim is met with keep-alive load, configurable.
-- Auth: the app token and lockout policy stay; on hosted mode the token
-  comes from config or the environment, never regenerated per boot, and
-  never logged. Plain HTTP never leaves the provider's TLS edge.
+  imports, schedules), so a boot resumes or parks it. One systemd unit
+  (solus.service, Restart=always) is the only OS-level piece.
+- The only inbound network surface is the WhatsApp webhook (Meta posts to
+  us; verify the hub signature, plain HTTP never leaves the provider's TLS
+  edge). Telegram is outbound-only long polling, so no public port is
+  needed until WhatsApp is switched on.
 - Zero cost stands: free hosting tier only, free models only, no paid
   add-ons. If a tier shrinks, the portable state makes migration an
   afternoon, and the fallback tier config keeps Solus running meanwhile.
