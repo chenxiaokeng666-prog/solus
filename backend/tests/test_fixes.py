@@ -23806,3 +23806,20 @@ def test_start_with_another_config_says_which_run_is_live(tmp_path):
     finally:
         embed.stop()
         srv.stop()
+
+
+def test_worker_partial_status_caveat_is_preserved(tmp_path):
+    """Issue #216: a caveat written after STATUS: PARTIAL is the worker's
+    account of what is unfinished and must be kept rather than replaced by
+    '(Part of this is unfinished.)'."""
+    app, srv = make_app(tmp_path, _status_script([
+        "I have the specs for three desks. STATUS: PARTIAL - "
+        "the last source would not load, so the prices are missing."
+    ]))
+    rows = run(asyncio.wait_for(_run_worker_turn(app), timeout=60))
+    srv.stop()
+    result = rows[0]["result"]
+    assert "STATUS:" not in result, result
+    assert "I have the specs for three desks." in result, result
+    assert "the last source would not load, so the prices are missing." in result, result
+    assert "Part of this is unfinished." not in result, result

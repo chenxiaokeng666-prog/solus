@@ -35051,8 +35051,9 @@ class Solus:
                                          "STATUS: DONE, STATUS: PARTIAL, "
                                          "or STATUS: BLOCKED."})
                             continue
+                        status_note = ""
                         if declared0:
-                            _sd, _st = _split_status(text)
+                            _sd, _st, status_note = _split_status_note(text)
                             text = self._shape("split_status", text, _st)
                             declared = _sd
                         else:
@@ -35079,9 +35080,9 @@ class Solus:
                                 # that said STATUS: DONE (dogfood 12-12,
                                 # REG-704)
                                 text = first_report
-                                _d, _t = _split_status(first_report)
+                                _d, _t, _sn = _split_status_note(first_report)
                                 if _d:
-                                    declared, text = _d, _t
+                                    declared, text, status_note = _d, _t, _sn
                                     undeclared = False
                         if declared in ("done", "partial") \
                                 and _BLOCKED_WORD.search(text or "") \
@@ -35097,9 +35098,14 @@ class Solus:
                             status, text = self._blocked_worker_result(
                                 task_id, ctx, text)
                         elif declared == "partial":
-                            if not re.search(r"(?i)partial|unfinished|"
-                                             r"could not verify|couldn't",
-                                             text or ""):
+                            if status_note:
+                                text = (
+                                    (text.rstrip() + "\n" + status_note)
+                                    if (text or "").strip() else status_note
+                                )
+                            elif not re.search(r"(?i)partial|unfinished|"
+                                               r"could not verify|couldn't",
+                                               text or ""):
                                 text = (text.rstrip() + (
                                     "\n(The worker did not report whether "
                                     "it finished.)" if undeclared else
@@ -43714,11 +43720,10 @@ _DOC_ONLY_LINE = ("The figures I could stand behind are in the file below; "
                   "I have nothing to add that it does not say.")
 
 
-def _split_status(text: str) -> tuple[str | None, str]:
-    """One STATUS: DONE|PARTIAL|BLOCKED line ends a worker report
-    (prompt survey #5/#16). Returns (declared, text without the line).
-    A trailing note on the line goes with it (never owner-visible), and
-    a DONE whose own note admits unfinished work counts as PARTIAL."""
+def _split_status_note(text: str) -> tuple[str | None, str, str]:
+    """Parse the trailing STATUS: DONE|PARTIAL|BLOCKED line and return
+    (declared, text without the line, trailing caveat note).
+    A DONE whose own note admits unfinished work counts as PARTIAL."""
     m = re.search(r"(?im)^\s*STATUS:\s*(DONE|PARTIAL|BLOCKED)\b([^\n]*)$",
                   text or "")
     if not m:
@@ -43728,15 +43733,28 @@ def _split_status(text: str) -> tuple[str | None, str]:
         # to the owner while the note path called that same report
         # unfinished (dogfood 12-12, REG-704)
         m = re.search(r"(?i)\s*\bSTATUS:\s*(DONE|PARTIAL|BLOCKED)"
-                      r"([^\n]*?)\s*[.!]?\s*$", text or "")
+                      r"([^\n]*)$", text or "")
     if not m:
-        return None, text
+        return None, text, ""
     declared = m.group(1).lower()
+    raw_note = (m.group(2) or "").strip()
     if declared == "done" and re.search(
             r"(?i)unfinished|incomplete|not (?:done|finished)\b|partial",
-            m.group(2) or ""):
+            raw_note):
         declared = "partial"
-    return declared, (text[:m.start()] + text[m.end():]).strip()
+    caveat = re.sub(r"^[\s\-–—:,;]+", "", raw_note).strip()
+    if caveat in ("", ".", "!", "?"):
+        caveat = ""
+    return declared, (text[:m.start()] + text[m.end():]).strip(), caveat
+
+
+def _split_status(text: str) -> tuple[str | None, str]:
+    """One STATUS: DONE|PARTIAL|BLOCKED line ends a worker report
+    (prompt survey #5/#16). Returns (declared, text without the line).
+    A trailing note on the line goes with it (never owner-visible), and
+    a DONE whose own note admits unfinished work counts as PARTIAL."""
+    declared, body, _ = _split_status_note(text)
+    return declared, body
 
 
 # ---- the runner's own verdict for a worker run (row 33, 12-17) ------------
